@@ -19,7 +19,7 @@ use crate::fixtures::{
     synthetic_characters, synthetic_custom_lists, synthetic_feed, synthetic_media,
     synthetic_schedule, synthetic_staff, synthetic_studios,
 };
-use crate::helpers::{matches_media_query, preferred_title};
+use crate::helpers::{cmp_ignore_case, matches_media_query_prelower, preferred_title};
 use crate::model::{
     BROWSE_PER_PAGE, BrowseFilters, BrowseListMode, BrowseSort, Character, CharacterDetailData,
     CustomList, EditEntryDraft, FeedItem, FeedKind, FeedTab, LIST_PER_PAGE, ListSort, ListStatus,
@@ -439,6 +439,28 @@ impl AppState {
         now
     }
 
+    /// Counts entries across all 6 status tabs in a single pass over `self.media`.
+    pub fn list_status_counts(&self, media_type: MediaType) -> [usize; 6] {
+        let mut counts = [0usize; 6];
+        for m in &self.media {
+            if m.media_type != media_type {
+                continue;
+            }
+            if let Some(e) = &m.list_entry {
+                match e.status {
+                    ListStatus::Current => counts[0] += 1,
+                    ListStatus::Planning => counts[1] += 1,
+                    ListStatus::Completed => counts[2] += 1,
+                    ListStatus::Paused => counts[3] += 1,
+                    ListStatus::Dropped => counts[4] += 1,
+                    ListStatus::Repeating => counts[5] += 1,
+                    ListStatus::All => {}
+                }
+            }
+        }
+        counts
+    }
+
     /// Counts entries in a given `(media_type, status)` bucket for the status rail.
     pub fn status_count(&self, media_type: MediaType, status: ListStatus) -> usize {
         self.media
@@ -460,6 +482,14 @@ impl AppState {
     /// Sorted, filtered slice of `My List` items matching active type, status, query, and sort.
     pub fn filtered_my_list(&self) -> Vec<&Media> {
         let lang = self.settings.title_lang;
+        let trimmed = self.list_query.trim();
+        let query_lower = if trimmed.is_empty() {
+            String::new()
+        } else if trimmed.is_ascii() {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_lowercase()
+        };
         let mut items: Vec<&Media> = self
             .media
             .iter()
@@ -468,7 +498,10 @@ impl AppState {
                 Some(e) => self.list_status == ListStatus::All || e.status == self.list_status,
                 None => false,
             })
-            .filter(|m| matches_media_query(m, &self.list_query, lang))
+            .filter(|m| {
+                query_lower.is_empty()
+                    || matches_media_query_prelower(m, trimmed, &query_lower, lang)
+            })
             .collect();
 
         match self.list_sort {
@@ -483,9 +516,7 @@ impl AppState {
                 sb.cmp(&sa).then_with(|| b.average_score.cmp(&a.average_score))
             }),
             ListSort::Title => items.sort_by(|a, b| {
-                preferred_title(a, lang)
-                    .to_lowercase()
-                    .cmp(&preferred_title(b, lang).to_lowercase())
+                cmp_ignore_case(preferred_title(a, lang), preferred_title(b, lang))
             }),
         }
         items
@@ -495,11 +526,22 @@ impl AppState {
     pub fn filtered_browse(&self) -> Vec<&Media> {
         let lang = self.settings.title_lang;
         let f = &self.browse_filters;
+        let trimmed = f.query.trim();
+        let query_lower = if trimmed.is_empty() {
+            String::new()
+        } else if trimmed.is_ascii() {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_lowercase()
+        };
         let mut items: Vec<&Media> = self
             .media
             .iter()
             .filter(|m| m.media_type == self.browse_media_type)
-            .filter(|m| matches_media_query(m, &f.query, lang))
+            .filter(|m| {
+                query_lower.is_empty()
+                    || matches_media_query_prelower(m, trimmed, &query_lower, lang)
+            })
             .filter(|m| f.genres.iter().all(|g| m.genres.iter().any(|mg| mg.eq_ignore_ascii_case(g))))
             .filter(|m| f.year.is_none_or(|y| m.season_year == Some(y)))
             .filter(|m| {
@@ -527,28 +569,22 @@ impl AppState {
             BrowseSort::StartDate => {
                 items.sort_by_key(|a| std::cmp::Reverse(a.season_year.unwrap_or(0)))
             }
-            BrowseSort::TitleRomaji => items.sort_by(|a, b| {
-                a.title
-                    .romaji
-                    .to_lowercase()
-                    .cmp(&b.title.romaji.to_lowercase())
-            }),
+            BrowseSort::TitleRomaji => {
+                items.sort_by(|a, b| cmp_ignore_case(&a.title.romaji, &b.title.romaji));
+            }
         }
         items
     }
 
     /// Collects sorted distinct genres available for the active `Browse` media type.
     pub fn available_genres(&self, media_type: MediaType) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
+        let mut set: BTreeSet<&str> = BTreeSet::new();
         for m in self.media.iter().filter(|m| m.media_type == media_type) {
             for g in &m.genres {
-                if !out.contains(g) {
-                    out.push(g.clone());
-                }
+                set.insert(g.as_str());
             }
         }
-        out.sort();
-        out
+        set.into_iter().map(str::to_owned).collect()
     }
 
     /// Collects sorted distinct years descending for the active `Browse` media type.
@@ -567,15 +603,26 @@ impl AppState {
     /// Matches anime & manga titles for the dossier `Search AniList` overlay (never screen jumps).
     pub fn catalog_search_results(&self) -> Vec<&Media> {
         let lang = self.settings.title_lang;
+        let trimmed = self.catalog_search_query.trim();
+        let query_lower = if trimmed.is_empty() {
+            String::new()
+        } else if trimmed.is_ascii() {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_lowercase()
+        };
+        let mut seen: std::collections::HashSet<i32> = std::collections::HashSet::new();
         let mut out: Vec<&Media> = Vec::new();
         for m in self.media.iter().chain(self.browse_live_items.iter()) {
             if !self.catalog_search_type.is_none_or(|t| m.media_type == t) {
                 continue;
             }
-            if !matches_media_query(m, &self.catalog_search_query, lang) {
+            if !query_lower.is_empty()
+                && !matches_media_query_prelower(m, trimmed, &query_lower, lang)
+            {
                 continue;
             }
-            if !out.iter().any(|existing| existing.id == m.id) {
+            if seen.insert(m.id) {
                 out.push(m);
             }
         }

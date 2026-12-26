@@ -1427,21 +1427,23 @@ fn studio_metric_strip(
 
 /// Groups a page's studio works by `season_year` descending (`None` last as `"TBA / Unlisted"`).
 fn group_media_by_year<'a>(items: Vec<&'a Media>) -> Vec<(Option<i32>, Vec<&'a Media>)> {
-    let mut groups: Vec<(Option<i32>, Vec<&'a Media>)> = Vec::new();
+    let mut by_year: std::collections::BTreeMap<std::cmp::Reverse<i32>, Vec<&'a Media>> =
+        std::collections::BTreeMap::new();
+    let mut tba: Vec<&'a Media> = Vec::new();
     for m in items {
-        let yr = m.season_year;
-        if let Some((_, list)) = groups.iter_mut().find(|(g_yr, _)| *g_yr == yr) {
-            list.push(m);
+        if let Some(yr) = m.season_year {
+            by_year.entry(std::cmp::Reverse(yr)).or_default().push(m);
         } else {
-            groups.push((yr, vec![m]));
+            tba.push(m);
         }
     }
-    groups.sort_by(|(a, _), (b, _)| match (a, b) {
-        (Some(ya), Some(yb)) => yb.cmp(ya),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
+    let mut groups: Vec<(Option<i32>, Vec<&'a Media>)> = by_year
+        .into_iter()
+        .map(|(std::cmp::Reverse(yr), list)| (Some(yr), list))
+        .collect();
+    if !tba.is_empty() {
+        groups.push((None, tba));
+    }
     groups
 }
 

@@ -920,12 +920,11 @@ pub fn browse_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Bre
         poster_grid(cols, gap, cards)
     };
 
-    let avail_w_pager = content_grid_width_dp(ctx, bp, s.ui.sidebar_collapsed, s.ui.sidebar_width_dp);
     let pager = pager_footer(
         skin,
         ctx,
         bp,
-        avail_w_pager,
+        avail_w,
         "browse-pager",
         page_info,
         animo_core::BROWSE_PER_PAGE,

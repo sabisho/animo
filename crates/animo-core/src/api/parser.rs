@@ -75,6 +75,7 @@ pub fn parse_media_list_collection(raw: &str) -> Result<(Vec<Media>, Vec<String>
     };
 
     let mut media_out: Vec<Media> = Vec::new();
+    let mut media_index: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
     let mut custom_names: Vec<String> = Vec::new();
     for list in lists {
         let is_custom = list
@@ -101,11 +102,13 @@ pub fn parse_media_list_collection(raw: &str) -> Result<(Vec<Media>, Vec<String>
             if let Some(entry) = parse_list_entry_node(entry_node) {
                 media.list_entry = Some(entry);
             }
-            if let Some(existing) = media_out.iter_mut().find(|m| m.id == media.id) {
-                if existing.list_entry.is_none() && media.list_entry.is_some() {
-                    existing.list_entry = media.list_entry;
+            if let Some(&idx) = media_index.get(&media.id) {
+                if media_out[idx].list_entry.is_none() && media.list_entry.is_some() {
+                    media_out[idx].list_entry = media.list_entry;
                 }
             } else {
+                let idx = media_out.len();
+                media_index.insert(media.id, idx);
                 media_out.push(media);
             }
         }

@@ -30,41 +30,73 @@ pub fn stats_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Brea
     let mt = s.core.stats_media_type;
     let is_anime = mt == MediaType::Anime;
 
-    let tracked: Vec<_> = s
-        .core
-        .media
-        .iter()
-        .filter(|m| m.media_type == mt && m.list_entry.is_some())
-        .collect();
-    let completed = tracked
-        .iter()
-        .filter(|m| m.list_entry.as_ref().is_some_and(|e| e.status == ListStatus::Completed))
-        .count();
-    let current = tracked
-        .iter()
-        .filter(|m| m.list_entry.as_ref().is_some_and(|e| e.status == ListStatus::Current))
-        .count();
-    let planning = tracked
-        .iter()
-        .filter(|m| m.list_entry.as_ref().is_some_and(|e| e.status == ListStatus::Planning))
-        .count();
-    let paused = tracked
-        .iter()
-        .filter(|m| m.list_entry.as_ref().is_some_and(|e| e.status == ListStatus::Paused))
-        .count();
-    let total_units: i32 = tracked
-        .iter()
-        .filter_map(|m| m.list_entry.as_ref().map(|e| e.progress))
-        .sum();
-    let scored: Vec<i32> = tracked
-        .iter()
-        .filter_map(|m| m.list_entry.as_ref().map(|e| e.score))
-        .filter(|&sc| sc > 0)
-        .collect();
-    let mean_score = if scored.is_empty() {
+    // Single pass over `s.core.media` to compute every KPI, score bucket, format mix, and
+    // timeline count with zero intermediate `Vec` allocations.
+    let mut tracked_count = 0usize;
+    let mut completed = 0usize;
+    let mut current = 0usize;
+    let mut planning = 0usize;
+    let mut paused = 0usize;
+    let mut total_units = 0i32;
+    let mut total_minutes = 0.0f32;
+    let mut score_sum = 0i64;
+    let mut scored_count = 0usize;
+    let mut buckets = [0usize; 5]; // <70, 70-79, 80-89, 90-99, 100
+    let mut fmt_primary = 0usize; // TV / Manga
+    let mut fmt_secondary = 0usize; // Movie / Novel
+    let mut dated_count = 0usize;
+    for m in &s.core.media {
+        if m.media_type != mt {
+            continue;
+        }
+        let Some(e) = &m.list_entry else {
+            continue;
+        };
+        tracked_count += 1;
+        match e.status {
+            ListStatus::Completed => completed += 1,
+            ListStatus::Current => current += 1,
+            ListStatus::Planning => planning += 1,
+            ListStatus::Paused => paused += 1,
+            _ => {}
+        }
+        total_units += e.progress;
+        total_minutes += e.progress.max(0) as f32 * m.duration.unwrap_or(24).max(1) as f32;
+        if e.score > 0 {
+            scored_count += 1;
+            score_sum += e.score as i64;
+            let idx = if e.score >= 100 {
+                4
+            } else if e.score >= 90 {
+                3
+            } else if e.score >= 80 {
+                2
+            } else if e.score >= 70 {
+                1
+            } else {
+                0
+            };
+            buckets[idx] += 1;
+        }
+        if is_anime {
+            if matches!(m.format, MediaFormat::Tv | MediaFormat::TvShort) {
+                fmt_primary += 1;
+            } else if m.format == MediaFormat::Movie {
+                fmt_secondary += 1;
+            }
+        } else if m.format == MediaFormat::Manga {
+            fmt_primary += 1;
+        } else if m.format == MediaFormat::Novel {
+            fmt_secondary += 1;
+        }
+        if e.started_at.is_some() || e.completed_at.is_some() {
+            dated_count += 1;
+        }
+    }
+    let mean_score = if scored_count == 0 {
         0
     } else {
-        scored.iter().sum::<i32>() / scored.len() as i32
+        (score_sum / scored_count as i64) as i32
     };
 
     let type_tabs = tabs(
@@ -161,7 +193,7 @@ pub fn stats_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Brea
                         format_score(mean_score, s.core.settings.score_format),
                     )),
             )
-            .child(if tracked.is_empty() {
+            .child(if tracked_count == 0 {
                 text("No entries tracked for this media type yet.")
                     .font(t.body_sm.to_text_style())
                     .color(c.text_muted)
@@ -197,19 +229,12 @@ pub fn stats_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Brea
     );
 
     // SINGLE AccentHero per screen (enforces 80/15/5 restraint rule).
-    let total_minutes: f32 = tracked
-        .iter()
-        .filter_map(|m| {
-            let eps = m.list_entry.as_ref()?.progress.max(0) as f32;
-            Some(eps * m.duration.unwrap_or(24).max(1) as f32)
-        })
-        .sum();
     let hero_value = if is_anime {
         format!("{:.1}", total_minutes / 1440.0)
     } else {
         total_units.to_string()
     };
-    let hero_sub = format!("{} tracked · {} scored", tracked.len(), scored.len());
+    let hero_sub = format!("{tracked_count} tracked · {scored_count} scored");
     let hero_card = stat_card(
         skin,
         ctx,
@@ -227,21 +252,6 @@ pub fn stats_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Brea
         None,
     );
 
-    let mut buckets = [0usize; 5]; // <70, 70-79, 80-89, 90-99, 100
-    for &sc in &scored {
-        let idx = if sc >= 100 {
-            4
-        } else if sc >= 90 {
-            3
-        } else if sc >= 80 {
-            2
-        } else if sc >= 70 {
-            1
-        } else {
-            0
-        };
-        buckets[idx] += 1;
-    }
     let peak = buckets.iter().copied().max().unwrap_or(0);
     let score_labels = ["≤69", "70", "80", "90", "100"];
     let score_bars: Vec<BarDatum<'_>> = buckets
@@ -269,7 +279,7 @@ pub fn stats_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Brea
                     .font(t.label_sm.to_text_style())
                     .color(c.text_muted),
             )
-            .child(if scored.is_empty() {
+            .child(if scored_count == 0 {
                 text("Rate entries to see your score distribution.")
                     .font(t.body_sm.to_text_style())
                     .color(c.text_muted)
@@ -287,37 +297,24 @@ pub fn stats_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Brea
             }),
     );
 
-    let completion_pct = if tracked.is_empty() {
+    let completion_pct = if tracked_count == 0 {
         0.0
     } else {
-        (completed as f32 / tracked.len() as f32).clamp(0.0, 1.0)
+        (completed as f32 / tracked_count as f32).clamp(0.0, 1.0)
     };
+    let fmt_other = tracked_count.saturating_sub(fmt_primary + fmt_secondary);
     let (fmt_a, fmt_b, fmt_c) = if is_anime {
-        let tv = tracked
-            .iter()
-            .filter(|m| matches!(m.format, MediaFormat::Tv | MediaFormat::TvShort))
-            .count();
-        let movie = tracked
-            .iter()
-            .filter(|m| m.format == MediaFormat::Movie)
-            .count();
-        let other = tracked.len().saturating_sub(tv + movie);
         (
-            ("TV", tv),
-            ("Movie", movie),
-            ("OVA / ONA / Special", other),
+            ("TV", fmt_primary),
+            ("Movie", fmt_secondary),
+            ("OVA / ONA / Special", fmt_other),
         )
     } else {
-        let manga = tracked
-            .iter()
-            .filter(|m| m.format == MediaFormat::Manga)
-            .count();
-        let novel = tracked
-            .iter()
-            .filter(|m| m.format == MediaFormat::Novel)
-            .count();
-        let other = tracked.len().saturating_sub(manga + novel);
-        (("Manga", manga), ("Novel", novel), ("One-shot", other))
+        (
+            ("Manga", fmt_primary),
+            ("Novel", fmt_secondary),
+            ("One-shot", fmt_other),
+        )
     };
     let format_segments: Vec<ProgressSegment<'_>> = [fmt_a, fmt_b, fmt_c]
         .into_iter()
@@ -370,14 +367,6 @@ pub fn stats_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Brea
             }),
     );
 
-    let dated_count = tracked
-        .iter()
-        .filter(|m| {
-            m.list_entry
-                .as_ref()
-                .is_some_and(|e| e.started_at.is_some() || e.completed_at.is_some())
-        })
-        .count();
     let heatmap_card = card(
         skin,
         ctx,

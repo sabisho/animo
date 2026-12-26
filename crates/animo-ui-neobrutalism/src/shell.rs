@@ -33,8 +33,8 @@ use neo_brutalism_rune::{
     snap_dp, toast_with_action,
 };
 use rune::{
-    Color, Cx, El, Image, ImageCache, Key, KeyEvent, Latest, ScrollPos, Shape, TextEdit, Tx, Waker,
-    col, el,
+    Color, Cx, El, Image, ImageCache, Key, KeyEvent, Latest, ScrollPos, Shape, SurfaceFit,
+    TextEdit, Tx, Waker, col, el,
 };
 
 use crate::components::top_bar;
@@ -55,6 +55,36 @@ const BROWSE_DEBOUNCE: Duration = Duration::from_millis(280);
 
 fn noop_waker() -> Waker {
     Arc::new(|| {})
+}
+
+/// In-memory cache of the active OAuth2 Bearer token so background API workers avoid blocking
+/// on OS Secret Service / D-Bus IPC on every GraphQL request.
+pub type SessionTokenCache = Arc<Mutex<Option<SecretToken>>>;
+
+#[inline]
+fn read_session_token(cache: &SessionTokenCache) -> Option<SecretToken> {
+    cache.lock().ok().and_then(|g| g.clone())
+}
+
+#[inline]
+fn read_or_load_session_token(cache: &SessionTokenCache) -> Result<Option<SecretToken>, String> {
+    if let Some(tok) = read_session_token(cache) {
+        return Ok(Some(tok));
+    }
+    let creds = rune::credentials::Credentials::system();
+    match creds.read_account(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT) {
+        Ok(Some(c)) => match SecretToken::from_secret_bytes(c.secret()) {
+            Ok(tok) => {
+                if let Ok(mut g) = cache.lock() {
+                    *g = Some(tok.clone());
+                }
+                Ok(Some(tok))
+            }
+            Err(msg) => Err(msg),
+        },
+        Ok(None) => Ok(None),
+        Err(err) => Err(format!("OS vault error: {err}")),
+    }
 }
 
 /// Waker-backed queue for off-UI background worker events (replaces polled `mpsc::Receiver`).
@@ -225,118 +255,126 @@ impl ImageWorkerPool {
                 _ => "animo-img-2",
             };
             let started = rune::task::serve(name, rx, |job| {
-                let store = LocalStore::open_default();
-                match job {
-                    ImageJob::Avatar {
-                        viewer_id,
-                        url,
-                        offline,
-                        epoch,
-                        epoch_ref,
-                        sender,
-                    } => {
-                        let disk_key = entity_cache_key("avatar", viewer_id, &url);
-                        if let Some(cached) =
-                            store.as_ref().and_then(|st| st.read_named_image_bytes(&disk_key))
-                        {
-                            sender.send(BgEvent::AvatarBytesReady { bytes: cached });
-                            return ControlFlow::Continue(());
-                        }
-                        if offline {
-                            sender.send(BgEvent::AvatarFailed);
-                            return ControlFlow::Continue(());
-                        }
-                        match fetch_image_bytes(&url, Arc::new(NativeTlsConnector)) {
-                            Ok(bytes) => {
-                                if epoch_ref.load(Ordering::Relaxed) == epoch
-                                    && let Some(st) = store.as_ref()
-                                {
-                                    let _ = st.write_named_image_bytes(&disk_key, &bytes);
-                                }
-                                sender.send(BgEvent::AvatarBytesReady { bytes });
+                // Keep a single cache-only LocalStore (never reads/parses prefs.json) and TLS
+                // connector alive across every job on this worker thread.
+                thread_local! {
+                    static WORKER_STORE: Option<LocalStore> = LocalStore::open_cache_default();
+                    static WORKER_TLS: Arc<NativeTlsConnector> = Arc::new(NativeTlsConnector);
+                }
+                let tls = WORKER_TLS.with(Arc::clone);
+                WORKER_STORE.with(|store| {
+                    match job {
+                        ImageJob::Avatar {
+                            viewer_id,
+                            url,
+                            offline,
+                            epoch,
+                            epoch_ref,
+                            sender,
+                        } => {
+                            let disk_key = entity_cache_key("avatar", viewer_id, &url);
+                            if let Some(cached) =
+                                store.as_ref().and_then(|st| st.read_named_image_bytes(&disk_key))
+                            {
+                                sender.send(BgEvent::AvatarBytesReady { bytes: cached });
+                                return;
                             }
-                            Err(_) => sender.send(BgEvent::AvatarFailed),
-                        }
-                    }
-                    ImageJob::Entity {
-                        key,
-                        url,
-                        offline,
-                        epoch,
-                        epoch_ref,
-                        sender,
-                    } => {
-                        let disk_key = format!("{key}_{}", animo_core::short_url_hash(&url));
-                        if let Some(cached) =
-                            store.as_ref().and_then(|st| st.read_named_image_bytes(&disk_key))
-                        {
-                            sender.send(BgEvent::EntityImageBytesReady {
-                                key,
-                                epoch,
-                                bytes: cached,
-                            });
-                            return ControlFlow::Continue(());
-                        }
-                        if offline {
-                            sender.send(BgEvent::EntityImageFailed { key, epoch });
-                            return ControlFlow::Continue(());
-                        }
-                        match fetch_image_bytes(&url, Arc::new(NativeTlsConnector)) {
-                            Ok(bytes) => {
-                                if epoch_ref.load(Ordering::Relaxed) == epoch
-                                    && let Some(st) = store.as_ref()
-                                {
-                                    let _ = st.write_named_image_bytes(&disk_key, &bytes);
+                            if offline {
+                                sender.send(BgEvent::AvatarFailed);
+                                return;
+                            }
+                            match fetch_image_bytes(&url, tls) {
+                                Ok(bytes) => {
+                                    if epoch_ref.load(Ordering::Relaxed) == epoch
+                                        && let Some(st) = store.as_ref()
+                                    {
+                                        let _ = st.write_named_image_bytes(&disk_key, &bytes);
+                                    }
+                                    sender.send(BgEvent::AvatarBytesReady { bytes });
                                 }
+                                Err(_) => sender.send(BgEvent::AvatarFailed),
+                            }
+                        }
+                        ImageJob::Entity {
+                            key,
+                            url,
+                            offline,
+                            epoch,
+                            epoch_ref,
+                            sender,
+                        } => {
+                            let disk_key = format!("{key}_{}", animo_core::short_url_hash(&url));
+                            if let Some(cached) =
+                                store.as_ref().and_then(|st| st.read_named_image_bytes(&disk_key))
+                            {
                                 sender.send(BgEvent::EntityImageBytesReady {
                                     key,
                                     epoch,
-                                    bytes,
+                                    bytes: cached,
                                 });
+                                return;
                             }
-                            Err(_) => sender.send(BgEvent::EntityImageFailed { key, epoch }),
-                        }
-                    }
-                    ImageJob::Cover {
-                        media_id,
-                        url,
-                        offline,
-                        epoch,
-                        epoch_ref,
-                        sender,
-                    } => {
-                        let disk_key = poster_cache_key(media_id, &url);
-                        if let Some(cached) =
-                            store.as_ref().and_then(|st| st.read_named_image_bytes(&disk_key))
-                        {
-                            sender.send(BgEvent::CoverBytesReady {
-                                media_id,
-                                epoch,
-                                bytes: cached,
-                            });
-                            return ControlFlow::Continue(());
-                        }
-                        if offline {
-                            sender.send(BgEvent::CoverFailed { media_id, epoch });
-                            return ControlFlow::Continue(());
-                        }
-                        match fetch_image_bytes(&url, Arc::new(NativeTlsConnector)) {
-                            Ok(bytes) => {
-                                if epoch_ref.load(Ordering::Relaxed) == epoch
-                                    && let Some(st) = store.as_ref()
-                                {
-                                    let _ = st.write_named_image_bytes(&disk_key, &bytes);
+                            if offline {
+                                sender.send(BgEvent::EntityImageFailed { key, epoch });
+                                return;
+                            }
+                            match fetch_image_bytes(&url, tls) {
+                                Ok(bytes) => {
+                                    if epoch_ref.load(Ordering::Relaxed) == epoch
+                                        && let Some(st) = store.as_ref()
+                                    {
+                                        let _ = st.write_named_image_bytes(&disk_key, &bytes);
+                                    }
+                                    sender.send(BgEvent::EntityImageBytesReady {
+                                        key,
+                                        epoch,
+                                        bytes,
+                                    });
                                 }
+                                Err(_) => sender.send(BgEvent::EntityImageFailed { key, epoch }),
+                            }
+                        }
+                        ImageJob::Cover {
+                            media_id,
+                            url,
+                            offline,
+                            epoch,
+                            epoch_ref,
+                            sender,
+                        } => {
+                            let disk_key = poster_cache_key(media_id, &url);
+                            if let Some(cached) =
+                                store.as_ref().and_then(|st| st.read_named_image_bytes(&disk_key))
+                            {
                                 sender.send(BgEvent::CoverBytesReady {
                                     media_id,
                                     epoch,
-                                    bytes,
+                                    bytes: cached,
                                 });
+                                return;
                             }
-                            Err(_) => sender.send(BgEvent::CoverFailed { media_id, epoch }),
+                            if offline {
+                                sender.send(BgEvent::CoverFailed { media_id, epoch });
+                                return;
+                            }
+                            match fetch_image_bytes(&url, tls) {
+                                Ok(bytes) => {
+                                    if epoch_ref.load(Ordering::Relaxed) == epoch
+                                        && let Some(st) = store.as_ref()
+                                    {
+                                        let _ = st.write_named_image_bytes(&disk_key, &bytes);
+                                    }
+                                    sender.send(BgEvent::CoverBytesReady {
+                                        media_id,
+                                        epoch,
+                                        bytes,
+                                    });
+                                }
+                                Err(_) => sender.send(BgEvent::CoverFailed { media_id, epoch }),
+                            }
                         }
                     }
-                }
+                });
                 ControlFlow::Continue(())
             });
             if started.is_ok() {
@@ -370,13 +408,17 @@ enum DiskIoJob {
 
 /// Lazy handle to the single `rune::task::serve` disk-persistence worker thread with
 /// dirty-flag write coalescing (`DISK_FLUSH_DEBOUNCE_SECS` quiet window + immediate `Drop` flush).
+///
+/// Crucially, marking a list dirty sets only a boolean flag (`dirty_anime` / `dirty_manga`) so
+/// rapid mutations (`+1 EP` bursts) perform **zero** `Vec<Media>` cloning until the quiet window
+/// expires and a single snapshot is handed off to the background writer (and freed there).
 #[derive(Default)]
 pub struct DiskIoQueue {
     #[cfg_attr(test, allow(dead_code))]
     tx: Option<Sender<DiskIoJob>>,
     pub dirty_settings: Option<Settings>,
-    pub dirty_anime: Option<(Vec<Media>, Vec<String>)>,
-    pub dirty_manga: Option<(Vec<Media>, Vec<String>)>,
+    pub dirty_anime: bool,
+    pub dirty_manga: bool,
     dirty_deadline_secs: Option<f64>,
     #[cfg(test)]
     pub flushed_jobs_count: usize,
@@ -387,9 +429,19 @@ impl DiskIoQueue {
     fn ensure_started(&mut self) -> Option<&Sender<DiskIoJob>> {
         if self.tx.is_none() {
             let (tx, rx) = mpsc::channel::<DiskIoJob>();
+            let mut store_opt: Option<LocalStore> = None;
             let started = rune::task::serve("animo-disk-io", rx, move |job| {
-                let Some(mut store) = LocalStore::open_default() else {
-                    return ControlFlow::Continue(());
+                // Keep one LocalStore alive inside this serial worker so prefs.json is not
+                // re-read/re-parsed on every save.
+                let store = match &mut store_opt {
+                    Some(st) => st,
+                    None => {
+                        store_opt = LocalStore::open_default();
+                        match &mut store_opt {
+                            Some(st) => st,
+                            None => return ControlFlow::Continue(()),
+                        }
+                    }
                 };
                 match job {
                     DiskIoJob::SaveSettings(settings) => {
@@ -431,7 +483,7 @@ impl DiskIoQueue {
     }
 
     pub fn has_dirty(&self) -> bool {
-        self.dirty_settings.is_some() || self.dirty_anime.is_some() || self.dirty_manga.is_some()
+        self.dirty_settings.is_some() || self.dirty_anime || self.dirty_manga
     }
 
     pub fn remaining_debounce(&self, now_secs: f64) -> Option<Duration> {
@@ -448,59 +500,91 @@ impl DiskIoQueue {
         self.dirty_deadline_secs = Some(now_secs + DISK_FLUSH_DEBOUNCE_SECS);
     }
 
-    pub fn mark_list_dirty(
-        &mut self,
-        media_type: MediaType,
-        items: Vec<Media>,
-        custom_list_names: Vec<String>,
-        now_secs: f64,
-    ) {
+    pub fn mark_list_dirty(&mut self, media_type: MediaType, now_secs: f64) {
         match media_type {
-            MediaType::Anime => self.dirty_anime = Some((items, custom_list_names)),
-            MediaType::Manga => self.dirty_manga = Some((items, custom_list_names)),
+            MediaType::Anime => self.dirty_anime = true,
+            MediaType::Manga => self.dirty_manga = true,
         }
         self.dirty_deadline_secs = Some(now_secs + DISK_FLUSH_DEBOUNCE_SECS);
     }
 
     pub fn drop_pending_lists(&mut self) {
-        self.dirty_anime = None;
-        self.dirty_manga = None;
+        self.dirty_anime = false;
+        self.dirty_manga = false;
         if self.dirty_settings.is_none() {
             self.dirty_deadline_secs = None;
         }
     }
 
     /// Flushes dirty entries if `now_secs >= dirty_deadline_secs`. Returns `true` if flushed.
-    pub fn flush_if_due(&mut self, now_secs: f64) -> bool {
+    pub fn flush_if_due(&mut self, core: &AppState, now_secs: f64) -> bool {
         if let Some(deadline) = self.dirty_deadline_secs
             && self.has_dirty()
             && now_secs >= deadline
         {
-            self.flush_now();
+            self.flush_now(core);
             return true;
         }
         false
     }
 
-    /// Immediately flushes all dirty settings and list snapshots in order.
-    pub fn flush_now(&mut self) {
+    /// Immediately snapshots and enqueues all dirty settings and list flags in order.
+    pub fn flush_now(&mut self, core: &AppState) {
         self.dirty_deadline_secs = None;
         if let Some(settings) = self.dirty_settings.take() {
             self.enqueue(DiskIoJob::SaveSettings(settings));
         }
-        if let Some((items, custom_list_names)) = self.dirty_anime.take() {
-            self.enqueue(DiskIoJob::SaveSyncedList {
-                media_type: MediaType::Anime,
-                items,
-                custom_list_names,
-            });
-        }
-        if let Some((items, custom_list_names)) = self.dirty_manga.take() {
-            self.enqueue(DiskIoJob::SaveSyncedList {
-                media_type: MediaType::Manga,
-                items,
-                custom_list_names,
-            });
+        if self.dirty_anime || self.dirty_manga {
+            let both = self.dirty_anime && self.dirty_manga;
+            if both {
+                self.dirty_anime = false;
+                self.dirty_manga = false;
+                let names: Vec<String> =
+                    core.custom_lists.iter().map(|l| l.name.clone()).collect();
+                let anime_items: Vec<Media> = core
+                    .media
+                    .iter()
+                    .filter(|m| m.media_type == MediaType::Anime)
+                    .cloned()
+                    .collect();
+                let manga_items: Vec<Media> = core
+                    .media
+                    .iter()
+                    .filter(|m| m.media_type == MediaType::Manga)
+                    .cloned()
+                    .collect();
+                self.enqueue(DiskIoJob::SaveSyncedList {
+                    media_type: MediaType::Anime,
+                    items: anime_items,
+                    custom_list_names: names.clone(),
+                });
+                self.enqueue(DiskIoJob::SaveSyncedList {
+                    media_type: MediaType::Manga,
+                    items: manga_items,
+                    custom_list_names: names,
+                });
+            } else {
+                let mt = if self.dirty_anime {
+                    self.dirty_anime = false;
+                    MediaType::Anime
+                } else {
+                    self.dirty_manga = false;
+                    MediaType::Manga
+                };
+                let custom_list_names: Vec<String> =
+                    core.custom_lists.iter().map(|l| l.name.clone()).collect();
+                let items: Vec<Media> = core
+                    .media
+                    .iter()
+                    .filter(|m| m.media_type == mt)
+                    .cloned()
+                    .collect();
+                self.enqueue(DiskIoJob::SaveSyncedList {
+                    media_type: mt,
+                    items,
+                    custom_list_names,
+                });
+            }
         }
     }
 
@@ -517,7 +601,9 @@ impl DiskIoQueue {
 
 impl Drop for DiskIoQueue {
     fn drop(&mut self) {
-        self.flush_now();
+        if let Some(settings) = self.dirty_settings.take() {
+            self.enqueue(DiskIoJob::SaveSettings(settings));
+        }
     }
 }
 
@@ -646,6 +732,8 @@ pub struct UiState {
     pub choreography: NavChoreography,
     pub bp_initialized: Cell<bool>,
     pub last_viewport_w: Cell<f32>,
+    pub last_scale_factor: Cell<f32>,
+    pub last_covers_sig: u64,
     pub last_poll_secs: Option<f64>,
     pub sidebar_collapsed: bool,
     pub sidebar_width_dp: f32,
@@ -686,6 +774,7 @@ pub struct UiState {
     pub entity_pending: HashSet<String>,
     pub entity_attempted: HashSet<String>,
     pub cache_epoch: Arc<AtomicU64>,
+    pub token_cache: SessionTokenCache,
     pub bg: BgQueue,
     pub disk_io: DiskIoQueue,
     pub img_pool: ImageWorkerPool,
@@ -700,6 +789,8 @@ impl Default for UiState {
             choreography: NavChoreography::from_width(1280.0),
             bp_initialized: Cell::new(false),
             last_viewport_w: Cell::new(1280.0),
+            last_scale_factor: Cell::new(1.0),
+            last_covers_sig: 0,
             last_poll_secs: None,
             sidebar_collapsed: false,
             sidebar_width_dp: neo_brutalism_rune::SIDEBAR_WIDTH_DP,
@@ -740,6 +831,7 @@ impl Default for UiState {
             entity_pending: HashSet::new(),
             entity_attempted: HashSet::new(),
             cache_epoch: Arc::new(AtomicU64::new(0)),
+            token_cache: Arc::new(Mutex::new(None)),
             bg: BgQueue::new(waker.clone()),
             disk_io: DiskIoQueue::default(),
             img_pool: ImageWorkerPool::default(),
@@ -770,6 +862,12 @@ pub fn setup(s: &mut AppHostState, waker: Waker) {
 pub struct AppHostState {
     pub core: AppState,
     pub ui: UiState,
+}
+
+impl Drop for AppHostState {
+    fn drop(&mut self) {
+        self.ui.disk_io.flush_now(&self.core);
+    }
 }
 
 impl AppHostState {
@@ -836,15 +934,9 @@ impl AppHostState {
                         tx.wake_after(delay);
                     }
                 }
-                AppEffect::PersistSyncedList {
-                    media_type,
-                    items,
-                    custom_list_names,
-                } => {
+                AppEffect::PersistSyncedList { media_type } => {
                     let now = self.ui.last_poll_secs.unwrap_or(0.0);
-                    self.ui
-                        .disk_io
-                        .mark_list_dirty(media_type, items, custom_list_names, now);
+                    self.ui.disk_io.mark_list_dirty(media_type, now);
                     if let Some(delay) = self.ui.disk_io.remaining_debounce(now) {
                         tx.wake_after(delay);
                     }
@@ -902,6 +994,7 @@ impl AppHostState {
                     let cancel = Arc::new(AtomicBool::new(false));
                     if let Err(msg) = crate::oauth_server::spawn_loopback_listener(
                         self.ui.bg.clone(),
+                        self.ui.token_cache.clone(),
                         self.core.settings.offline_read_only,
                         cancel.clone(),
                     ) {
@@ -930,6 +1023,7 @@ impl AppHostState {
                     let show_adult = self.core.settings.show_adult_content;
                     let quota_rem = self.core.rate_limit.remaining;
                     let sender = self.ui.bg.clone();
+                    let token_cache = self.ui.token_cache.clone();
                     let input: (String, MediaType, BrowseFilters, u32, u32, bool, bool, u32) = (
                         cache_key,
                         media_type,
@@ -952,7 +1046,7 @@ impl AppHostState {
                             offline,
                             quota_rem,
                         )| {
-                            let store = LocalStore::open_default();
+                            let store = LocalStore::open_cache_default();
                             let now = unix_now_secs();
                             if let Some((items, page_info, fetched_at)) =
                                 store.as_ref().and_then(|st| st.load_browse_page(&cache_key))
@@ -987,12 +1081,7 @@ impl AppHostState {
                                     page_info,
                                 });
                             }
-                            let creds = rune::credentials::Credentials::system();
-                            let opt_token = creds
-                                .read_account(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
-                                .ok()
-                                .flatten()
-                                .and_then(|c| SecretToken::from_secret_bytes(c.secret()).ok());
+                            let opt_token = read_session_token(&token_cache);
                             let mut client =
                                 AniListClient::new(Some(Arc::new(NativeTlsConnector)));
                             client.set_bearer_token(opt_token);
@@ -1025,8 +1114,9 @@ impl AppHostState {
                     let quota_rem = self.core.rate_limit.remaining;
                     let media_status = self.core.find_media(media_id).map(|m| m.status);
                     let sender = self.ui.bg.clone();
+                    let token_cache = self.ui.token_cache.clone();
                     let _ = rune::task::spawn("animo-media-detail", move || {
-                        let store = LocalStore::open_default();
+                        let store = LocalStore::open_cache_default();
                         let ttl = detail_ttl_secs(media_status);
                         if let Some((cached, fetched_at)) =
                             store.as_ref().and_then(|st| st.load_media_detail(media_id))
@@ -1052,12 +1142,7 @@ impl AppHostState {
                                 return;
                             }
                         }
-                        let creds = rune::credentials::Credentials::system();
-                        let opt_token = creds
-                            .read_account(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
-                            .ok()
-                            .flatten()
-                            .and_then(|c| SecretToken::from_secret_bytes(c.secret()).ok());
+                        let opt_token = read_session_token(&token_cache);
                         let mut client = AniListClient::new(Some(Arc::new(NativeTlsConnector)));
                         client.set_bearer_token(opt_token);
                         match client.fetch_media_detail(media_id, offline) {
@@ -1085,8 +1170,9 @@ impl AppHostState {
                     let offline = self.core.settings.offline_read_only;
                     let quota_rem = self.core.rate_limit.remaining;
                     let sender = self.ui.bg.clone();
+                    let token_cache = self.ui.token_cache.clone();
                     let _ = rune::task::spawn("animo-character-detail", move || {
-                        let store = LocalStore::open_default();
+                        let store = LocalStore::open_cache_default();
                         if let Some((cached, fetched_at)) =
                             store.as_ref().and_then(|st| st.load_character_detail(id))
                         {
@@ -1115,12 +1201,7 @@ impl AppHostState {
                                 return;
                             }
                         }
-                        let creds = rune::credentials::Credentials::system();
-                        let opt_token = creds
-                            .read_account(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
-                            .ok()
-                            .flatten()
-                            .and_then(|c| SecretToken::from_secret_bytes(c.secret()).ok());
+                        let opt_token = read_session_token(&token_cache);
                         let mut client = AniListClient::new(Some(Arc::new(NativeTlsConnector)));
                         client.set_bearer_token(opt_token);
                         match client.fetch_character_detail(id, offline) {
@@ -1148,8 +1229,9 @@ impl AppHostState {
                     let offline = self.core.settings.offline_read_only;
                     let quota_rem = self.core.rate_limit.remaining;
                     let sender = self.ui.bg.clone();
+                    let token_cache = self.ui.token_cache.clone();
                     let _ = rune::task::spawn("animo-staff-detail", move || {
-                        let store = LocalStore::open_default();
+                        let store = LocalStore::open_cache_default();
                         if let Some((cached, fetched_at)) =
                             store.as_ref().and_then(|st| st.load_staff_detail(id))
                         {
@@ -1178,12 +1260,7 @@ impl AppHostState {
                                 return;
                             }
                         }
-                        let creds = rune::credentials::Credentials::system();
-                        let opt_token = creds
-                            .read_account(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
-                            .ok()
-                            .flatten()
-                            .and_then(|c| SecretToken::from_secret_bytes(c.secret()).ok());
+                        let opt_token = read_session_token(&token_cache);
                         let mut client = AniListClient::new(Some(Arc::new(NativeTlsConnector)));
                         client.set_bearer_token(opt_token);
                         match client.fetch_staff_detail(id, offline) {
@@ -1216,8 +1293,9 @@ impl AppHostState {
                     let offline = self.core.settings.offline_read_only;
                     let quota_rem = self.core.rate_limit.remaining;
                     let sender = self.ui.bg.clone();
+                    let token_cache = self.ui.token_cache.clone();
                     let _ = rune::task::spawn("animo-studio-detail", move || {
-                        let store = LocalStore::open_default();
+                        let store = LocalStore::open_cache_default();
                         if let Some((cached, fetched_at)) =
                             store.as_ref().and_then(|st| st.load_studio_detail(&cache_key))
                         {
@@ -1247,12 +1325,7 @@ impl AppHostState {
                                 return;
                             }
                         }
-                        let creds = rune::credentials::Credentials::system();
-                        let opt_token = creds
-                            .read_account(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
-                            .ok()
-                            .flatten()
-                            .and_then(|c| SecretToken::from_secret_bytes(c.secret()).ok());
+                        let opt_token = read_session_token(&token_cache);
                         let mut client = AniListClient::new(Some(Arc::new(NativeTlsConnector)));
                         client.set_bearer_token(opt_token);
                         match client.fetch_studio_detail(
@@ -1295,8 +1368,9 @@ impl AppHostState {
                     let offline = self.core.settings.offline_read_only;
                     let quota_rem = self.core.rate_limit.remaining;
                     let sender = self.ui.bg.clone();
+                    let token_cache = self.ui.token_cache.clone();
                     let _ = rune::task::spawn("animo-fetch-feed", move || {
-                        let store = LocalStore::open_default();
+                        let store = LocalStore::open_cache_default();
                         if let Some((cached, fetched_at)) =
                             store.as_ref().and_then(|st| st.load_feed())
                         {
@@ -1324,12 +1398,13 @@ impl AppHostState {
                                 return;
                             }
                         }
-                        let creds = rune::credentials::Credentials::system();
-                        let opt_token = creds
-                            .read_account(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
-                            .ok()
-                            .flatten()
-                            .and_then(|c| SecretToken::from_secret_bytes(c.secret()).ok());
+                        let opt_token = match read_or_load_session_token(&token_cache) {
+                            Ok(tok) => tok,
+                            Err(msg) => {
+                                sender.send(BgEvent::FeedFailed { message: msg });
+                                return;
+                            }
+                        };
                         let Some(token) = opt_token else {
                             sender.send(BgEvent::FeedFailed {
                                 message: "Sign in to load your AniList feed.".to_owned(),
@@ -1356,6 +1431,7 @@ impl AppHostState {
                 AppEffect::VerifyAndStoreToken(secret) => {
                     let offline = self.core.settings.offline_read_only;
                     let sender = self.ui.bg.clone();
+                    let token_cache = self.ui.token_cache.clone();
                     let _ = rune::task::spawn("animo-verify-token", move || {
                         let mut client =
                             AniListClient::new(Some(Arc::new(NativeTlsConnector)));
@@ -1372,6 +1448,9 @@ impl AppHostState {
                                         "Could not save token to OS vault: {err}"
                                     )));
                                     return;
+                                }
+                                if let Ok(mut g) = token_cache.lock() {
+                                    *g = Some(secret);
                                 }
                                 sender.send(BgEvent::AuthVerified {
                                     username: viewer.name,
@@ -1390,20 +1469,10 @@ impl AppHostState {
                     self.ui.syncing = true;
                     let offline = self.core.settings.offline_read_only;
                     let sender = self.ui.bg.clone();
+                    let token_cache = self.ui.token_cache.clone();
                     let _ = rune::task::spawn("animo-sync-lists", move || {
-                        let creds = rune::credentials::Credentials::system();
-                        let token = match creds.read_account(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT) {
-                            Ok(Some(c)) => match SecretToken::from_secret_bytes(c.secret()) {
-                                Ok(t) => t,
-                                Err(msg) => {
-                                    sender.send(BgEvent::SyncFailed {
-                                        message: msg,
-                                        unauthorized: true,
-                                    });
-                                    sender.send(BgEvent::SyncFinished);
-                                    return;
-                                }
-                            },
+                        let token = match read_or_load_session_token(&token_cache) {
+                            Ok(Some(t)) => t,
                             Ok(None) => {
                                 sender.send(BgEvent::SyncFailed {
                                     message: "No stored token found in OS vault.".to_owned(),
@@ -1412,10 +1481,11 @@ impl AppHostState {
                                 sender.send(BgEvent::SyncFinished);
                                 return;
                             }
-                            Err(err) => {
+                            Err(msg) => {
+                                let unauth = !msg.starts_with("OS vault error:");
                                 sender.send(BgEvent::SyncFailed {
-                                    message: format!("OS vault error: {err}"),
-                                    unauthorized: false,
+                                    message: msg,
+                                    unauthorized: unauth,
                                 });
                                 sender.send(BgEvent::SyncFinished);
                                 return;
@@ -1450,20 +1520,10 @@ impl AppHostState {
                 AppEffect::ExecuteMutation(mutation) => {
                     let offline = self.core.settings.offline_read_only;
                     let sender = self.ui.bg.clone();
+                    let token_cache = self.ui.token_cache.clone();
                     let _ = rune::task::spawn("animo-mutation", move || {
-                        let creds = rune::credentials::Credentials::system();
-                        let token = match creds.read_account(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT) {
-                            Ok(Some(c)) => match SecretToken::from_secret_bytes(c.secret()) {
-                                Ok(t) => t,
-                                Err(msg) => {
-                                    sender.send(BgEvent::MutationFailed {
-                                        mutation,
-                                        message: msg,
-                                        unauthorized: true,
-                                    });
-                                    return;
-                                }
-                            },
+                        let token = match read_or_load_session_token(&token_cache) {
+                            Ok(Some(t)) => t,
                             Ok(None) => {
                                 sender.send(BgEvent::MutationFailed {
                                     mutation,
@@ -1472,11 +1532,12 @@ impl AppHostState {
                                 });
                                 return;
                             }
-                            Err(err) => {
+                            Err(msg) => {
+                                let unauth = !msg.starts_with("OS vault error:");
                                 sender.send(BgEvent::MutationFailed {
                                     mutation,
-                                    message: format!("OS vault error: {err}"),
-                                    unauthorized: false,
+                                    message: msg,
+                                    unauthorized: unauth,
                                 });
                                 return;
                             }
@@ -1501,6 +1562,9 @@ impl AppHostState {
                 AppEffect::DeleteStoredToken => {
                     if let Some(flag) = self.ui.oauth_cancel.take() {
                         flag.store(true, Ordering::Relaxed);
+                    }
+                    if let Ok(mut g) = self.ui.token_cache.lock() {
+                        *g = None;
                     }
                     self.ui.viewer_avatar = None;
                     self.ui.viewer_avatar_pending = false;
@@ -1703,10 +1767,64 @@ fn route_nav_items(origin: Route, compact: bool) -> Vec<NavItem<'static>> {
     items
 }
 
+/// Lightweight signature covering every state input read by [`queue_visible_covers`].
+/// Lets `poll()` skip filtering/sorting `state.core.media` when nothing relevant changed.
+fn compute_covers_signature(s: &AppHostState) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.core.nav.current.hash(&mut h);
+    s.core.settings.offline_read_only.hash(&mut h);
+    s.core.list_media_type.hash(&mut h);
+    s.core.list_status.hash(&mut h);
+    s.core.list_sort.hash(&mut h);
+    s.core.list_page.hash(&mut h);
+    s.core.list_query.hash(&mut h);
+    s.core.browse_page.hash(&mut h);
+    s.core.browse_live_active.hash(&mut h);
+    s.core.browse_loading.hash(&mut h);
+    s.core.studio_page.hash(&mut h);
+    s.core.studio_sort.hash(&mut h);
+    s.core.studio_main_only.hash(&mut h);
+    s.core.stats_favs_page.hash(&mut h);
+    s.core.detail_recs_page.hash(&mut h);
+    s.core.media.len().hash(&mut h);
+    s.core.browse_live_items.len().hash(&mut h);
+    s.core.detail_cache.len().hash(&mut h);
+    s.core.character_cache.len().hash(&mut h);
+    s.core.staff_cache.len().hash(&mut h);
+    s.core.studio_cache.len().hash(&mut h);
+    s.ui.cache_epoch.load(Ordering::Relaxed).hash(&mut h);
+    s.ui.cover_pending.len().hash(&mut h);
+    s.ui.cover_images.len().hash(&mut h);
+    s.ui.cover_attempted.len().hash(&mut h);
+    s.ui.entity_pending.len().hash(&mut h);
+    s.ui.entity_attempted.len().hash(&mut h);
+    s.ui.viewer_avatar_pending.hash(&mut h);
+    s.ui.viewer_avatar_attempted.hash(&mut h);
+    match &s.core.auth_status {
+        animo_core::AuthStatus::SignedIn {
+            viewer_id,
+            avatar_url,
+            ..
+        } => {
+            1u8.hash(&mut h);
+            viewer_id.hash(&mut h);
+            avatar_url.hash(&mut h);
+        }
+        _ => 0u8.hash(&mut h),
+    }
+    h.finish()
+}
+
 /// Lazily loads up to 4 missing cover images for the currently visible route (plus viewer
 /// avatar in Account) completely off the UI thread: checks the local disk cache on the worker
 /// first, then falls back to HTTPS via `rune_http` + `animo-tls` and writes atomically there.
 fn queue_visible_covers(s: &mut AppHostState) {
+    let sig = compute_covers_signature(s);
+    if sig == s.ui.last_covers_sig {
+        return;
+    }
+    s.ui.last_covers_sig = sig;
     let offline = s.core.settings.offline_read_only;
     if s.ui.viewer_avatar.is_none()
         && !s.ui.viewer_avatar_pending
@@ -1939,7 +2057,7 @@ pub fn poll(s: &mut AppHostState, now: f64, tx: &mut Tx) -> bool {
     let dt_ms = (dt_secs * 1000.0).round() as u32;
 
     if s.ui.disk_io.has_dirty()
-        && !s.ui.disk_io.flush_if_due(now)
+        && !s.ui.disk_io.flush_if_due(&s.core, now)
         && let Some(delay) = s.ui.disk_io.remaining_debounce(now)
     {
         tx.wake_after(delay);
@@ -2034,7 +2152,13 @@ pub fn poll(s: &mut AppHostState, now: f64, tx: &mut Tx) -> bool {
             }
             BgEvent::AvatarBytesReady { bytes } => {
                 s.ui.viewer_avatar_pending = false;
-                s.ui.viewer_avatar = Some(s.ui.image_cache.load(bytes));
+                let scale = s.ui.last_scale_factor.get().clamp(1.0, 4.0);
+                s.ui.viewer_avatar = Some(s.ui.image_cache.load_resized(
+                    bytes,
+                    [96.0, 96.0],
+                    scale,
+                    SurfaceFit::Fill,
+                ));
             }
             BgEvent::AvatarFailed => {
                 s.ui.viewer_avatar_pending = false;
@@ -2081,7 +2205,13 @@ pub fn poll(s: &mut AppHostState, now: f64, tx: &mut Tx) -> bool {
                     continue;
                 }
                 s.ui.cover_pending.remove(&media_id);
-                let img = s.ui.image_cache.load(bytes);
+                let scale = s.ui.last_scale_factor.get().clamp(1.0, 4.0);
+                let img = s.ui.image_cache.load_resized(
+                    bytes,
+                    [324.0, 486.0],
+                    scale,
+                    SurfaceFit::Fit,
+                );
                 if let Some(evicted_id) = s.ui.cover_images.insert(media_id, img) {
                     s.ui.cover_attempted.remove(&evicted_id);
                 }
@@ -2097,11 +2227,14 @@ pub fn poll(s: &mut AppHostState, now: f64, tx: &mut Tx) -> bool {
                 items,
                 page_info,
             } => {
-                s.core.browse_cache_insert(cache_key.clone(), items.clone(), page_info);
                 if s.core.browse_cache_key(s.core.browse_page) == cache_key {
+                    s.core
+                        .browse_cache_insert(cache_key, items.clone(), page_info);
                     s.core.browse_live_items = items;
                     s.core.browse_page_info = page_info;
                     s.core.browse_live_active = true;
+                } else {
+                    s.core.browse_cache_insert(cache_key, items, page_info);
                 }
             }
             BgEvent::MediaDetailLoaded {
@@ -2199,7 +2332,13 @@ pub fn poll(s: &mut AppHostState, now: f64, tx: &mut Tx) -> bool {
                     continue;
                 }
                 s.ui.entity_pending.remove(&key);
-                let img = s.ui.image_cache.load(bytes);
+                let scale = s.ui.last_scale_factor.get().clamp(1.0, 4.0);
+                let img = s.ui.image_cache.load_resized(
+                    bytes,
+                    [300.0, 420.0],
+                    scale,
+                    SurfaceFit::Fit,
+                );
                 if let Some(evicted_key) = s.ui.entity_images.insert(key, img) {
                     s.ui.entity_attempted.remove(&evicted_key);
                 }
@@ -2253,6 +2392,7 @@ pub fn view(s: &AppHostState, cx: &mut Cx<AppHostState>) -> El {
     let _net_online = cx.network_status().is_online();
     let skin = active_skin(ctx.mode);
     s.ui.last_viewport_w.set(ctx.viewport_size.0);
+    s.ui.last_scale_factor.set(ctx.scale_factor);
 
     let (bp, chor) = if !s.ui.bp_initialized.get() {
         let cold_bp = resolve_breakpoint(ctx.viewport_size.0);
@@ -2272,7 +2412,7 @@ pub fn view(s: &AppHostState, cx: &mut Cx<AppHostState>) -> El {
     let is_compact = bp == Breakpoint::Compact;
     let currently_dark = ctx.mode.is_dark();
     let nav_items = route_nav_items(s.core.nav.origin_top_level, is_compact);
-    let route_key = s.core.nav.current.route_key();
+    let route_key = s.core.nav.current.route_key_cow();
 
     let bar = top_bar(
         skin,
@@ -2825,23 +2965,22 @@ mod tests {
     #[test]
     fn disk_io_queue_coalesces_dirty_writes_and_flushes_on_deadline() {
         let mut q = DiskIoQueue::default();
-        let sample = animo_core::fixtures::synthetic_media();
-        let names = vec!["Favs".to_owned()];
+        let core = AppState::default();
 
         // Rapid mutations within the 2.0s quiet window coalesce into 1 Anime write + 1 Settings write.
-        q.mark_list_dirty(MediaType::Anime, sample.clone(), names.clone(), 1.0);
-        q.mark_list_dirty(MediaType::Anime, sample.clone(), names.clone(), 1.5);
+        q.mark_list_dirty(MediaType::Anime, 1.0);
+        q.mark_list_dirty(MediaType::Anime, 1.5);
         q.mark_settings_dirty(animo_core::Settings::default(), 2.0);
         assert!(q.has_dirty());
-        assert!(!q.flush_if_due(3.5)); // deadline = 4.0
+        assert!(!q.flush_if_due(&core, 3.5)); // deadline = 4.0
         assert_eq!(q.flushed_jobs_count, 0);
 
-        assert!(q.flush_if_due(4.1));
+        assert!(q.flush_if_due(&core, 4.1));
         assert!(!q.has_dirty());
         assert_eq!(q.flushed_jobs_count, 2); // 1 settings + 1 anime (coalesced)
 
         // Clearing cache drops pending dirty list writes so deleted files are never resurrected.
-        q.mark_list_dirty(MediaType::Manga, sample, names, 5.0);
+        q.mark_list_dirty(MediaType::Manga, 5.0);
         q.clear_cache();
         assert!(!q.has_dirty());
         assert_eq!(q.flushed_jobs_count, 3); // only ClearCache

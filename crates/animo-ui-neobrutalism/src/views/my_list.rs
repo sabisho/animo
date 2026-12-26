@@ -83,9 +83,11 @@ pub fn my_list_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Br
         .child(row1_left)
         .child(add_btn);
 
+    let status_counts = s.core.list_status_counts(mt);
     let status_labels_owned: Vec<String> = ListStatus::TABS
         .iter()
-        .map(|&st| format!("{} ({})", status_text(st, mt), s.core.status_count(mt, st)))
+        .enumerate()
+        .map(|(i, &st)| format!("{} ({})", status_text(st, mt), status_counts[i]))
         .collect();
     let status_label_refs: Vec<&str> = status_labels_owned.iter().map(String::as_str).collect();
     let active_status_idx = ListStatus::TABS

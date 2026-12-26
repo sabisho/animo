@@ -102,11 +102,11 @@ pub fn schedule_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: B
             )),
     );
 
-    let slots: Vec<_> = s
+    let slots: Vec<(&animo_core::ScheduleSlot, &animo_core::Media)> = s
         .core
         .filtered_schedule()
         .into_iter()
-        .filter(|slot| s.core.find_media(slot.media_id).is_some())
+        .filter_map(|slot| Some((slot, s.core.find_media(slot.media_id)?)))
         .collect();
     let body = if slots.is_empty() {
         if s.core.schedule_my_list_only {
@@ -141,11 +141,9 @@ pub fn schedule_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: B
             )
         }
     } else {
-        let avail_w = content_grid_width_dp(ctx, bp, s.ui.sidebar_collapsed, s.ui.sidebar_width_dp);
         let cards: Vec<El> = slots
             .into_iter()
-            .filter_map(|slot| {
-                let m = s.core.find_media(slot.media_id)?;
+            .map(|(slot, m)| {
                 let mid = m.id;
                 let title = preferred_title(m, s.core.settings.title_lang);
                 let on_list = m.list_entry.is_some();
@@ -236,12 +234,12 @@ pub fn schedule_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: B
                     ));
                 }
 
-                Some(card(
+                card(
                     skin,
                     ctx,
                     CardConfig::default_card(skin).padding(sp.s3),
                     inner,
-                ))
+                )
             })
             .collect();
         adaptive_grid(skin, avail_w, 380.0, 14.0, cards)

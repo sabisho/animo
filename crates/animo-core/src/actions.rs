@@ -310,8 +310,6 @@ pub enum AppEffect {
     PersistSettings,
     PersistSyncedList {
         media_type: MediaType,
-        items: Vec<crate::model::Media>,
-        custom_list_names: Vec<String>,
     },
     ClearCache,
     OpenExternalUrl(String),
@@ -817,11 +815,13 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             state
                 .browse_fetched_at
                 .insert(cache_key.clone(), crate::cache::unix_now_secs());
-            state.browse_cache_insert(cache_key.clone(), items.clone(), page_info);
             if state.browse_cache_key(state.browse_page) == cache_key {
+                state.browse_cache_insert(cache_key, items.clone(), page_info);
                 state.browse_live_items = items;
                 state.browse_page_info = page_info;
                 state.browse_live_active = true;
+            } else {
+                state.browse_cache_insert(cache_key, items, page_info);
             }
         }
         AppAction::BrowseFetchFailed(msg) => {
@@ -2052,17 +2052,7 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
                 }
             }
             if !from_cache {
-                let saved_items: Vec<crate::model::Media> = state
-                    .media
-                    .iter()
-                    .filter(|m| m.media_type == media_type)
-                    .cloned()
-                    .collect();
-                effects.push(AppEffect::PersistSyncedList {
-                    media_type,
-                    items: saved_items,
-                    custom_list_names,
-                });
+                effects.push(AppEffect::PersistSyncedList { media_type });
             }
         }
         AppAction::SyncFailed {
@@ -2112,22 +2102,7 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
                         sync_entry_id_across_caches(state, media_id, eid);
                     }
                     if let Some(mt) = state.find_media(media_id).map(|m| m.media_type) {
-                        let items: Vec<crate::model::Media> = state
-                            .media
-                            .iter()
-                            .filter(|m| m.media_type == mt)
-                            .cloned()
-                            .collect();
-                        let custom_list_names: Vec<String> = state
-                            .custom_lists
-                            .iter()
-                            .map(|l| l.name.clone())
-                            .collect();
-                        effects.push(AppEffect::PersistSyncedList {
-                            media_type: mt,
-                            items,
-                            custom_list_names,
-                        });
+                        effects.push(AppEffect::PersistSyncedList { media_type: mt });
                     }
                 }
                 MutationResult::EntryDeleted {
@@ -2135,22 +2110,7 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
                     rate_limit,
                 } => {
                     state.rate_limit = rate_limit;
-                    let custom_list_names: Vec<String> = state
-                        .custom_lists
-                        .iter()
-                        .map(|l| l.name.clone())
-                        .collect();
-                    let items: Vec<crate::model::Media> = state
-                        .media
-                        .iter()
-                        .filter(|m| m.media_type == media_type)
-                        .cloned()
-                        .collect();
-                    effects.push(AppEffect::PersistSyncedList {
-                        media_type,
-                        items,
-                        custom_list_names,
-                    });
+                    effects.push(AppEffect::PersistSyncedList { media_type });
                 }
                 MutationResult::FavouriteToggled { rate_limit }
                 | MutationResult::NotificationsRead { rate_limit } => {

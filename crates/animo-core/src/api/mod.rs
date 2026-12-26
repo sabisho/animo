@@ -279,7 +279,7 @@ impl AniListClient {
             return Err(ApiError::InsecureEndpoint);
         }
 
-        let payload = encode_graphql_body(query, variables_json)?;
+        let payload = encode_graphql_body_raw_vars(query, variables_json)?;
         let mut req = Request::post(&self.endpoint)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
@@ -504,6 +504,32 @@ pub fn encode_browse_variables(
     w.end_array().map_err(map_err)?;
     w.end_object().map_err(map_err)?;
     w.finish().map_err(map_err)?;
+    Ok(out)
+}
+
+/// Fast-path GraphQL body encoder that splices an already-encoded JSON `variables` object
+/// directly without re-parsing it through `rune_json::parse`.
+fn encode_graphql_body_raw_vars(
+    query: &str,
+    variables_json: Option<&str>,
+) -> Result<String, ApiError> {
+    let extra = variables_json.map_or(0, |v| v.len() + 16);
+    let mut out = String::with_capacity(query.len() + extra + 32);
+    let mut w = JsonWriter::compact(&mut out);
+    w.begin_object()
+        .map_err(|e| ApiError::Json(e.to_string()))?;
+    w.field_str("query", query)
+        .map_err(|e| ApiError::Json(e.to_string()))?;
+    w.end_object()
+        .map_err(|e| ApiError::Json(e.to_string()))?;
+    w.finish().map_err(|e| ApiError::Json(e.to_string()))?;
+    if let Some(vars_raw) = variables_json {
+        // Replace trailing '}' with ',"variables":<vars_raw>}'.
+        out.pop();
+        out.push_str(r#","variables":"#);
+        out.push_str(vars_raw);
+        out.push('}');
+    }
     Ok(out)
 }
 

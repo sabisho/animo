@@ -113,6 +113,59 @@ pub fn title_case_season(season: MediaSeason) -> &'static str {
     }
 }
 
+/// Zero-allocation case-insensitive substring check.
+/// Expects `needle_lower` to already be lowercased (fast ASCII byte scan with Unicode fallback).
+#[inline]
+pub fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        if nb.len() > hb.len() {
+            return false;
+        }
+        return hb
+            .windows(nb.len())
+            .any(|w| w.iter().zip(nb).all(|(&a, &b)| a.to_ascii_lowercase() == b));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+/// Zero-allocation case-insensitive ordering comparison for sorting titles.
+#[inline]
+pub fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        let mut ia = a.bytes().map(|c| c.to_ascii_lowercase());
+        let mut ib = b.bytes().map(|c| c.to_ascii_lowercase());
+        loop {
+            match (ia.next(), ib.next()) {
+                (Some(x), Some(y)) => match x.cmp(&y) {
+                    std::cmp::Ordering::Equal => continue,
+                    ord => return ord,
+                },
+                (None, Some(_)) => return std::cmp::Ordering::Less,
+                (Some(_), None) => return std::cmp::Ordering::Greater,
+                (None, None) => return std::cmp::Ordering::Equal,
+            }
+        }
+    }
+    let mut ia = a.chars().flat_map(char::to_lowercase);
+    let mut ib = b.chars().flat_map(char::to_lowercase);
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(x), Some(y)) => match x.cmp(&y) {
+                std::cmp::Ordering::Equal => continue,
+                ord => return ord,
+            },
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, None) => return std::cmp::Ordering::Equal,
+        }
+    }
+}
+
 /// Normalizes airing countdown text to `"Ep 9 in 1d 4h"` (lowercase units, no leading zeros).
 pub fn format_airing_readable(episode: i32, raw_label: &str) -> String {
     let trimmed = raw_label.trim();
@@ -121,30 +174,38 @@ pub fn format_airing_readable(episode: i32, raw_label: &str) -> String {
     } else {
         trimmed
     };
-    let lower = without_in.to_ascii_lowercase();
-    let mut cleaned = String::with_capacity(lower.len());
-    let chars: Vec<char> = lower.chars().collect();
+    let mut out = String::with_capacity(without_in.len() + 16);
+    use std::fmt::Write;
+    let _ = write!(&mut out, "Ep {episode} in ");
+    let bytes = without_in.as_bytes();
     let mut i = 0;
-    while i < chars.len() {
-        if chars[i].is_ascii_digit() {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
             let start = i;
-            while i < chars.len() && chars[i].is_ascii_digit() {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            let num_slice: String = chars[start..i].iter().collect();
-            let is_unit_token = i < chars.len() && matches!(chars[i], 'd' | 'h' | 'm' | 's');
+            let num_bytes = &bytes[start..i];
+            let is_unit_token = i < bytes.len()
+                && matches!(bytes[i].to_ascii_lowercase(), b'd' | b'h' | b'm' | b's');
             if is_unit_token {
-                let stripped = num_slice.trim_start_matches('0');
-                cleaned.push_str(if stripped.is_empty() { "0" } else { stripped });
+                let first_nz = num_bytes.iter().position(|&b| b != b'0');
+                match first_nz {
+                    Some(pos) => out.push_str(std::str::from_utf8(&num_bytes[pos..]).unwrap_or("0")),
+                    None => out.push('0'),
+                }
             } else {
-                cleaned.push_str(&num_slice);
+                out.push_str(std::str::from_utf8(num_bytes).unwrap_or(""));
             }
         } else {
-            cleaned.push(chars[i]);
-            i += 1;
+            let ch = without_in[i..].chars().next().unwrap();
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            i += ch.len_utf8();
         }
     }
-    format!("Ep {episode} in {cleaned}")
+    out
 }
 
 /// Single plain-text context-aware metadata line rendered for a media card.
@@ -277,21 +338,45 @@ pub fn format_score(score_0_100: i32, format: ScoreFormat) -> String {
 
 /// Unified client-side search predicate matching preferred title, Romaji, Native, studio, genres,
 /// and tags.
+#[inline]
 pub fn matches_media_query(media: &Media, raw_query: &str, lang: TitleLang) -> bool {
     let trimmed = raw_query.trim();
     if trimmed.is_empty() {
         return true;
     }
-    let q = trimmed.to_lowercase();
-    preferred_title(media, lang).to_lowercase().contains(&q)
-        || media.title.romaji.to_lowercase().contains(&q)
-        || media.title.native.contains(trimmed)
-        || media.studio.to_lowercase().contains(&q)
-        || media.genres.iter().any(|g| g.to_lowercase().contains(&q))
+    if trimmed.is_ascii() {
+        let q = trimmed.to_ascii_lowercase();
+        matches_media_query_prelower(media, trimmed, &q, lang)
+    } else {
+        let q = trimmed.to_lowercase();
+        matches_media_query_prelower(media, trimmed, &q, lang)
+    }
+}
+
+/// Fast path of [`matches_media_query`] taking a pre-lowercased query so callers filtering a
+/// whole collection allocate the lowercase query string only once.
+#[inline]
+pub fn matches_media_query_prelower(
+    media: &Media,
+    trimmed_query: &str,
+    query_lower: &str,
+    lang: TitleLang,
+) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    contains_ignore_case(preferred_title(media, lang), query_lower)
+        || contains_ignore_case(&media.title.romaji, query_lower)
+        || media.title.native.contains(trimmed_query)
+        || contains_ignore_case(&media.studio, query_lower)
+        || media
+            .genres
+            .iter()
+            .any(|g| contains_ignore_case(g, query_lower))
         || media
             .tags
             .iter()
-            .any(|t| t.name.to_lowercase().contains(&q))
+            .any(|t| contains_ignore_case(&t.name, query_lower))
 }
 
 /// Applies `auto_start_date`, `auto_complete`, completion-date backfill, progress clamping, and
@@ -559,10 +644,12 @@ fn strip_anilist_embed_tokens(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while !rest.is_empty() {
-        let lower = rest.to_ascii_lowercase();
         let mut matched_len = None;
         for prefix in ["img", "webm", "youtube"] {
-            if lower.starts_with(prefix) {
+            if rest.len() >= prefix.len()
+                && rest.is_char_boundary(prefix.len())
+                && rest[..prefix.len()].eq_ignore_ascii_case(prefix)
+            {
                 let after_prefix = &rest[prefix.len()..];
                 let after_digits =
                     after_prefix.trim_start_matches(|c: char| c.is_ascii_digit() || c == '%');
@@ -762,15 +849,28 @@ pub fn parse_rich_synopsis(raw: &str) -> Vec<SynopsisParagraph> {
             cur_text.push('\n');
             pending_break = false;
         }
-        let mut tmp = [0u8; 4];
+        // Batch contiguous plain-text runs instead of pushing one char at a time.
+        let run_start = i;
+        i += ch.len_utf8();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'<' || b == b'&' || b == b'\r' || b == b'\n' {
+                break;
+            }
+            if b < 0x80 {
+                i += 1;
+            } else {
+                let next_ch = raw[i..].chars().next().unwrap();
+                i += next_ch.len_utf8();
+            }
+        }
         push_str(
-            ch.encode_utf8(&mut tmp),
+            &raw[run_start..i],
             bold_depth > 0,
             italic_depth > 0,
             &mut cur_text,
             &mut cur_spans,
         );
-        i += ch.len_utf8();
     }
     flush_para(&mut cur_text, &mut cur_spans, &mut paragraphs);
     paragraphs

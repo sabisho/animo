@@ -177,6 +177,84 @@ fn list_status_str(s: ListStatus) -> &'static str {
 /// Schema version written into every cached JSON envelope (`{ "v": 1, "fetched_at": ..., "data": ... }`).
 pub const CACHE_ENVELOPE_VERSION: u32 = 1;
 
+/// Single-pass envelope writer: writes `{"v":1,"fetched_at":...,"data":...}` directly through
+/// `JsonWriter` with zero intermediate `String` and zero re-parsing.
+pub fn write_cache_envelope(
+    fetched_at: u64,
+    write_data: impl FnOnce(&mut rune_json::JsonWriter<'_, String>) -> Result<(), rune_json::JsonError>,
+) -> Result<String, rune_json::JsonError> {
+    let mut out = String::with_capacity(256);
+    let mut w = rune_json::JsonWriter::compact(&mut out);
+    w.begin_object()?;
+    w.field_i64("v", CACHE_ENVELOPE_VERSION as i64)?;
+    w.field_i64("fetched_at", fetched_at as i64)?;
+    w.key("data")?;
+    write_data(&mut w)?;
+    w.end_object()?;
+    w.finish()?;
+    Ok(out)
+}
+
+/// Single-pass envelope reader: parses `raw` once, validates schema version, and passes the
+/// borrowed `data` [`rune_json::Node`] directly to `decode` (zero re-serialization / zero copy).
+pub fn read_cache_envelope<T>(
+    raw: &str,
+    expected_v: u32,
+    decode: impl FnOnce(rune_json::Node<'_>) -> Option<T>,
+) -> Option<(u64, T)> {
+    let doc = rune_json::parse(raw).ok()?;
+    let root = doc.root();
+    let v = root.get("v")?.as_i64()?;
+    if v != expected_v as i64 {
+        return None;
+    }
+    let fetched_at = root.get("fetched_at")?.as_i64()?.max(0) as u64;
+    let data_node = root.get("data")?;
+    let val = decode(data_node)?;
+    Some((fetched_at, val))
+}
+
+/// Encodes synced [`Media`] items and custom list names directly into a [`rune_json::JsonWriter`].
+pub fn write_synced_list(
+    w: &mut rune_json::JsonWriter<'_, String>,
+    items: &[Media],
+    custom_lists: &[String],
+) -> Result<(), rune_json::JsonError> {
+    w.begin_object()?;
+    w.key("custom_lists")?;
+    w.begin_array()?;
+    for name in custom_lists {
+        w.str(name)?;
+    }
+    w.end_array()?;
+    w.key("items")?;
+    w.begin_array()?;
+    for m in items {
+        write_media_obj(w, m)?;
+    }
+    w.end_array()?;
+    w.end_object()
+}
+
+/// Parses synced [`Media`] items and custom list names directly from a borrowed `Node`.
+pub fn parse_synced_list_node(root: rune_json::Node<'_>) -> (Vec<Media>, Vec<String>) {
+    let custom_lists = root
+        .get("custom_lists")
+        .and_then(|n| n.iter_array())
+        .map(|it| it.filter_map(|x| x.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+
+    let mut items = Vec::new();
+    if let Some(arr) = root.get("items").and_then(|n| n.iter_array()) {
+        for n in arr {
+            if let Some(m) = parse_media_obj(n) {
+                items.push(m);
+            }
+        }
+    }
+    (items, custom_lists)
+}
+
 /// Wraps an already-encoded JSON `data` payload inside a versioned cache envelope.
 pub fn wrap_cache_envelope(fetched_at: u64, data_json: &str) -> Result<String, rune_json::JsonError> {
     let data_doc = rune_json::parse(data_json)?;
@@ -315,22 +393,9 @@ pub fn synced_list_to_json(
     items: &[Media],
     custom_lists: &[String],
 ) -> Result<String, rune_json::JsonError> {
-    let mut out = String::new();
+    let mut out = String::with_capacity(items.len() * 256 + 64);
     let mut w = rune_json::JsonWriter::compact(&mut out);
-    w.begin_object()?;
-    w.key("custom_lists")?;
-    w.begin_array()?;
-    for name in custom_lists {
-        w.str(name)?;
-    }
-    w.end_array()?;
-    w.key("items")?;
-    w.begin_array()?;
-    for m in items {
-        write_media_obj(&mut w, m)?;
-    }
-    w.end_array()?;
-    w.end_object()?;
+    write_synced_list(&mut w, items, custom_lists)?;
     w.finish()?;
     Ok(out)
 }
@@ -498,22 +563,7 @@ pub(crate) fn parse_media_obj(n: rune_json::Node<'_>) -> Option<Media> {
 /// Decodes synced [`Media`] items and custom list names written by [`synced_list_to_json`].
 pub fn synced_list_from_json(raw: &str) -> Result<(Vec<Media>, Vec<String>), rune_json::JsonError> {
     let doc = rune_json::parse(raw)?;
-    let root = doc.root();
-    let custom_lists = root
-        .get("custom_lists")
-        .and_then(|n| n.iter_array())
-        .map(|it| it.filter_map(|x| x.as_str().map(str::to_owned)).collect())
-        .unwrap_or_default();
-
-    let mut items = Vec::new();
-    if let Some(arr) = root.get("items").and_then(|n| n.iter_array()) {
-        for n in arr {
-            if let Some(m) = parse_media_obj(n) {
-                items.push(m);
-            }
-        }
-    }
-    Ok((items, custom_lists))
+    Ok(parse_synced_list_node(doc.root()))
 }
 
 #[cfg(test)]

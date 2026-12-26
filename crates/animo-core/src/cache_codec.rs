@@ -42,26 +42,24 @@ fn parse_page_info(n: Node<'_>) -> PageInfo {
     }
 }
 
-pub fn browse_page_to_json(items: &[Media], info: PageInfo) -> Result<String, JsonError> {
-    let mut out = String::new();
-    let mut w = JsonWriter::compact(&mut out);
+pub fn write_browse_page(
+    w: &mut JsonWriter<'_, String>,
+    items: &[Media],
+    info: PageInfo,
+) -> Result<(), JsonError> {
     w.begin_object()?;
     w.key("page_info")?;
-    write_page_info(&mut w, info)?;
+    write_page_info(w, info)?;
     w.key("items")?;
     w.begin_array()?;
     for m in items {
-        write_media_obj(&mut w, m)?;
+        write_media_obj(w, m)?;
     }
     w.end_array()?;
-    w.end_object()?;
-    w.finish()?;
-    Ok(out)
+    w.end_object()
 }
 
-pub fn browse_page_from_json(raw: &str) -> Result<(Vec<Media>, PageInfo), JsonError> {
-    let doc = rune_json::parse(raw)?;
-    let root = doc.root();
+pub fn parse_browse_page_node(root: Node<'_>) -> (Vec<Media>, PageInfo) {
     let info = root.get("page_info").map(parse_page_info).unwrap_or_default();
     let mut items = Vec::new();
     if let Some(arr) = root.get("items").and_then(|n| n.iter_array()) {
@@ -71,25 +69,36 @@ pub fn browse_page_from_json(raw: &str) -> Result<(Vec<Media>, PageInfo), JsonEr
             }
         }
     }
-    Ok((items, info))
+    (items, info)
 }
 
-pub fn media_detail_to_json(d: &MediaDetailData) -> Result<String, JsonError> {
-    let mut out = String::new();
+pub fn browse_page_to_json(items: &[Media], info: PageInfo) -> Result<String, JsonError> {
+    let mut out = String::with_capacity(items.len() * 256 + 64);
     let mut w = JsonWriter::compact(&mut out);
+    write_browse_page(&mut w, items, info)?;
+    w.finish()?;
+    Ok(out)
+}
+
+pub fn browse_page_from_json(raw: &str) -> Result<(Vec<Media>, PageInfo), JsonError> {
+    let doc = rune_json::parse(raw)?;
+    Ok(parse_browse_page_node(doc.root()))
+}
+
+pub fn write_media_detail(w: &mut JsonWriter<'_, String>, d: &MediaDetailData) -> Result<(), JsonError> {
     w.begin_object()?;
     w.field_i64("media_id", d.media_id as i64)?;
     if let Some(sd) = d.start_date {
         w.key("start_date")?;
-        write_simple_date_obj(&mut w, sd)?;
+        write_simple_date_obj(w, sd)?;
     }
     if let Some(ed) = d.end_date {
         w.key("end_date")?;
-        write_simple_date_obj(&mut w, ed)?;
+        write_simple_date_obj(w, ed)?;
     }
-    write_opt_str(&mut w, "hashtag", d.hashtag.as_deref())?;
-    write_opt_i32(&mut w, "main_studio_id", d.main_studio_id)?;
-    write_opt_str(&mut w, "main_studio_name", d.main_studio_name.as_deref())?;
+    write_opt_str(w, "hashtag", d.hashtag.as_deref())?;
+    write_opt_i32(w, "main_studio_id", d.main_studio_id)?;
+    write_opt_str(w, "main_studio_name", d.main_studio_name.as_deref())?;
 
     w.key("synonyms")?;
     w.begin_array()?;
@@ -122,13 +131,13 @@ pub fn media_detail_to_json(d: &MediaDetailData) -> Result<String, JsonError> {
         w.field_i64("character_id", c.character_id as i64)?;
         w.field_str("character_name", &c.character_name)?;
         w.field_str("character_native", &c.character_native)?;
-        write_opt_str(&mut w, "character_image_url", c.character_image_url.as_deref())?;
+        write_opt_str(w, "character_image_url", c.character_image_url.as_deref())?;
         w.field_str("role", &c.role)?;
-        write_opt_i32(&mut w, "va_staff_id", c.va_staff_id)?;
-        write_opt_str(&mut w, "va_name", c.va_name.as_deref())?;
-        write_opt_str(&mut w, "va_native", c.va_native.as_deref())?;
-        write_opt_str(&mut w, "va_language", c.va_language.as_deref())?;
-        write_opt_str(&mut w, "va_image_url", c.va_image_url.as_deref())?;
+        write_opt_i32(w, "va_staff_id", c.va_staff_id)?;
+        write_opt_str(w, "va_name", c.va_name.as_deref())?;
+        write_opt_str(w, "va_native", c.va_native.as_deref())?;
+        write_opt_str(w, "va_language", c.va_language.as_deref())?;
+        write_opt_str(w, "va_image_url", c.va_image_url.as_deref())?;
         w.end_object()?;
     }
     w.end_array()?;
@@ -141,7 +150,7 @@ pub fn media_detail_to_json(d: &MediaDetailData) -> Result<String, JsonError> {
         w.field_str("name", &st.name)?;
         w.field_str("native_name", &st.native_name)?;
         w.field_str("role", &st.role)?;
-        write_opt_str(&mut w, "image_url", st.image_url.as_deref())?;
+        write_opt_str(w, "image_url", st.image_url.as_deref())?;
         w.end_object()?;
     }
     w.end_array()?;
@@ -153,7 +162,7 @@ pub fn media_detail_to_json(d: &MediaDetailData) -> Result<String, JsonError> {
         w.field_i64("media_id", r.media_id as i64)?;
         w.field_str("relation_label", &r.relation_label)?;
         w.key("media")?;
-        write_media_obj(&mut w, &r.media)?;
+        write_media_obj(w, &r.media)?;
         w.end_object()?;
     }
     w.end_array()?;
@@ -176,7 +185,7 @@ pub fn media_detail_to_json(d: &MediaDetailData) -> Result<String, JsonError> {
     w.key("recommendations")?;
     w.begin_array()?;
     for rec in &d.recommendations {
-        write_media_obj(&mut w, rec)?;
+        write_media_obj(w, rec)?;
     }
     w.end_array()?;
 
@@ -197,14 +206,18 @@ pub fn media_detail_to_json(d: &MediaDetailData) -> Result<String, JsonError> {
     }
     w.end_array()?;
 
-    w.end_object()?;
+    w.end_object()
+}
+
+pub fn media_detail_to_json(d: &MediaDetailData) -> Result<String, JsonError> {
+    let mut out = String::with_capacity(1024);
+    let mut w = JsonWriter::compact(&mut out);
+    write_media_detail(&mut w, d)?;
     w.finish()?;
     Ok(out)
 }
 
-pub fn media_detail_from_json(raw: &str) -> Result<MediaDetailData, JsonError> {
-    let doc = rune_json::parse(raw)?;
-    let r = doc.root();
+pub fn parse_media_detail_node(r: Node<'_>) -> MediaDetailData {
     let mut d = MediaDetailData {
         media_id: r.get("media_id").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
         start_date: r.get("start_date").and_then(parse_simple_date),
@@ -317,23 +330,29 @@ pub fn media_detail_from_json(raw: &str) -> Result<MediaDetailData, JsonError> {
             }
         }
     }
-    Ok(d)
+    d
 }
 
-pub fn character_detail_to_json(c: &CharacterDetailData) -> Result<String, JsonError> {
-    let mut out = String::new();
-    let mut w = JsonWriter::compact(&mut out);
+pub fn media_detail_from_json(raw: &str) -> Result<MediaDetailData, JsonError> {
+    let doc = rune_json::parse(raw)?;
+    Ok(parse_media_detail_node(doc.root()))
+}
+
+pub fn write_character_detail(
+    w: &mut JsonWriter<'_, String>,
+    c: &CharacterDetailData,
+) -> Result<(), JsonError> {
     w.begin_object()?;
     w.field_i64("id", c.id as i64)?;
     w.field_str("name", &c.name)?;
     w.field_str("native_name", &c.native_name)?;
-    write_opt_str(&mut w, "image_url", c.image_url.as_deref())?;
+    write_opt_str(w, "image_url", c.image_url.as_deref())?;
     w.field_str("description", &c.description)?;
-    write_opt_str(&mut w, "gender", c.gender.as_deref())?;
-    write_opt_str(&mut w, "age", c.age.as_deref())?;
+    write_opt_str(w, "gender", c.gender.as_deref())?;
+    write_opt_str(w, "age", c.age.as_deref())?;
     if let Some(bd) = c.birthday {
         w.key("birthday")?;
-        write_simple_date_obj(&mut w, bd)?;
+        write_simple_date_obj(w, bd)?;
     }
     w.field_i64("favourites", c.favourites as i64)?;
     w.field_bool("is_favourite", c.is_favourite)?;
@@ -342,22 +361,26 @@ pub fn character_detail_to_json(c: &CharacterDetailData) -> Result<String, JsonE
     for a in &c.appearances {
         w.begin_object()?;
         w.key("media")?;
-        write_media_obj(&mut w, &a.media)?;
+        write_media_obj(w, &a.media)?;
         w.field_str("role", &a.role)?;
-        write_opt_i32(&mut w, "va_staff_id", a.va_staff_id)?;
-        write_opt_str(&mut w, "va_name", a.va_name.as_deref())?;
-        write_opt_str(&mut w, "va_language", a.va_language.as_deref())?;
+        write_opt_i32(w, "va_staff_id", a.va_staff_id)?;
+        write_opt_str(w, "va_name", a.va_name.as_deref())?;
+        write_opt_str(w, "va_language", a.va_language.as_deref())?;
         w.end_object()?;
     }
     w.end_array()?;
-    w.end_object()?;
+    w.end_object()
+}
+
+pub fn character_detail_to_json(c: &CharacterDetailData) -> Result<String, JsonError> {
+    let mut out = String::with_capacity(512);
+    let mut w = JsonWriter::compact(&mut out);
+    write_character_detail(&mut w, c)?;
     w.finish()?;
     Ok(out)
 }
 
-pub fn character_detail_from_json(raw: &str) -> Result<CharacterDetailData, JsonError> {
-    let doc = rune_json::parse(raw)?;
-    let r = doc.root();
+pub fn parse_character_detail_node(r: Node<'_>) -> CharacterDetailData {
     let mut c = CharacterDetailData {
         id: r.get("id").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
         name: r.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
@@ -386,22 +409,28 @@ pub fn character_detail_from_json(raw: &str) -> Result<CharacterDetailData, Json
             }
         }
     }
-    Ok(c)
+    c
 }
 
-pub fn staff_detail_to_json(s: &StaffDetailData) -> Result<String, JsonError> {
-    let mut out = String::new();
-    let mut w = JsonWriter::compact(&mut out);
+pub fn character_detail_from_json(raw: &str) -> Result<CharacterDetailData, JsonError> {
+    let doc = rune_json::parse(raw)?;
+    Ok(parse_character_detail_node(doc.root()))
+}
+
+pub fn write_staff_detail(
+    w: &mut JsonWriter<'_, String>,
+    s: &StaffDetailData,
+) -> Result<(), JsonError> {
     w.begin_object()?;
     w.field_i64("id", s.id as i64)?;
     w.field_str("name", &s.name)?;
     w.field_str("native_name", &s.native_name)?;
-    write_opt_str(&mut w, "image_url", s.image_url.as_deref())?;
-    write_opt_str(&mut w, "language", s.language.as_deref())?;
-    write_opt_str(&mut w, "hometown", s.hometown.as_deref())?;
+    write_opt_str(w, "image_url", s.image_url.as_deref())?;
+    write_opt_str(w, "language", s.language.as_deref())?;
+    write_opt_str(w, "hometown", s.hometown.as_deref())?;
     if let Some(bd) = s.birthday {
         w.key("birthday")?;
-        write_simple_date_obj(&mut w, bd)?;
+        write_simple_date_obj(w, bd)?;
     }
     w.key("occupations")?;
     w.begin_array()?;
@@ -426,7 +455,7 @@ pub fn staff_detail_to_json(s: &StaffDetailData) -> Result<String, JsonError> {
         w.field_str("character_name", &vc.character_name)?;
         w.field_str("role", &vc.role)?;
         w.key("media")?;
-        write_media_obj(&mut w, &vc.media)?;
+        write_media_obj(w, &vc.media)?;
         w.end_object()?;
     }
     w.end_array()?;
@@ -436,18 +465,22 @@ pub fn staff_detail_to_json(s: &StaffDetailData) -> Result<String, JsonError> {
         w.begin_object()?;
         w.field_str("role", &pc.role)?;
         w.key("media")?;
-        write_media_obj(&mut w, &pc.media)?;
+        write_media_obj(w, &pc.media)?;
         w.end_object()?;
     }
     w.end_array()?;
-    w.end_object()?;
+    w.end_object()
+}
+
+pub fn staff_detail_to_json(s: &StaffDetailData) -> Result<String, JsonError> {
+    let mut out = String::with_capacity(512);
+    let mut w = JsonWriter::compact(&mut out);
+    write_staff_detail(&mut w, s)?;
     w.finish()?;
     Ok(out)
 }
 
-pub fn staff_detail_from_json(raw: &str) -> Result<StaffDetailData, JsonError> {
-    let doc = rune_json::parse(raw)?;
-    let r = doc.root();
+pub fn parse_staff_detail_node(r: Node<'_>) -> StaffDetailData {
     let mut s = StaffDetailData {
         id: r.get("id").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
         name: r.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
@@ -495,35 +528,45 @@ pub fn staff_detail_from_json(raw: &str) -> Result<StaffDetailData, JsonError> {
             }
         }
     }
-    Ok(s)
+    s
 }
 
-pub fn studio_detail_to_json(st: &StudioDetailData) -> Result<String, JsonError> {
-    let mut out = String::new();
-    let mut w = JsonWriter::compact(&mut out);
+pub fn staff_detail_from_json(raw: &str) -> Result<StaffDetailData, JsonError> {
+    let doc = rune_json::parse(raw)?;
+    Ok(parse_staff_detail_node(doc.root()))
+}
+
+pub fn write_studio_detail(
+    w: &mut JsonWriter<'_, String>,
+    st: &StudioDetailData,
+) -> Result<(), JsonError> {
     w.begin_object()?;
     w.field_i64("id", st.id as i64)?;
     w.field_str("name", &st.name)?;
     w.field_bool("is_animation_studio", st.is_animation_studio)?;
-    write_opt_str(&mut w, "site_url", st.site_url.as_deref())?;
+    write_opt_str(w, "site_url", st.site_url.as_deref())?;
     w.field_i64("favourites", st.favourites as i64)?;
     w.field_bool("is_favourite", st.is_favourite)?;
     w.key("page_info")?;
-    write_page_info(&mut w, st.page_info)?;
+    write_page_info(w, st.page_info)?;
     w.key("media")?;
     w.begin_array()?;
     for m in &st.media {
-        write_media_obj(&mut w, m)?;
+        write_media_obj(w, m)?;
     }
     w.end_array()?;
-    w.end_object()?;
+    w.end_object()
+}
+
+pub fn studio_detail_to_json(st: &StudioDetailData) -> Result<String, JsonError> {
+    let mut out = String::with_capacity(st.media.len() * 256 + 128);
+    let mut w = JsonWriter::compact(&mut out);
+    write_studio_detail(&mut w, st)?;
     w.finish()?;
     Ok(out)
 }
 
-pub fn studio_detail_from_json(raw: &str) -> Result<StudioDetailData, JsonError> {
-    let doc = rune_json::parse(raw)?;
-    let r = doc.root();
+pub fn parse_studio_detail_node(r: Node<'_>) -> StudioDetailData {
     let mut st = StudioDetailData {
         id: r.get("id").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
         name: r.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
@@ -541,12 +584,15 @@ pub fn studio_detail_from_json(raw: &str) -> Result<StudioDetailData, JsonError>
             }
         }
     }
-    Ok(st)
+    st
 }
 
-pub fn feed_to_json(items: &[FeedItem]) -> Result<String, JsonError> {
-    let mut out = String::new();
-    let mut w = JsonWriter::compact(&mut out);
+pub fn studio_detail_from_json(raw: &str) -> Result<StudioDetailData, JsonError> {
+    let doc = rune_json::parse(raw)?;
+    Ok(parse_studio_detail_node(doc.root()))
+}
+
+pub fn write_feed(w: &mut JsonWriter<'_, String>, items: &[FeedItem]) -> Result<(), JsonError> {
     w.begin_array()?;
     for it in items {
         w.begin_object()?;
@@ -560,21 +606,26 @@ pub fn feed_to_json(items: &[FeedItem]) -> Result<String, JsonError> {
         w.field_str("author", &it.author)?;
         w.field_str("message", &it.message)?;
         w.field_str("time_label", &it.time_label)?;
-        write_opt_i32(&mut w, "media_id", it.media_id)?;
+        write_opt_i32(w, "media_id", it.media_id)?;
         w.field_bool("unread", it.unread)?;
         w.field_i64("like_count", it.like_count as i64)?;
         w.field_bool("is_liked", it.is_liked)?;
         w.end_object()?;
     }
-    w.end_array()?;
+    w.end_array()
+}
+
+pub fn feed_to_json(items: &[FeedItem]) -> Result<String, JsonError> {
+    let mut out = String::with_capacity(items.len() * 128 + 16);
+    let mut w = JsonWriter::compact(&mut out);
+    write_feed(&mut w, items)?;
     w.finish()?;
     Ok(out)
 }
 
-pub fn feed_from_json(raw: &str) -> Result<Vec<FeedItem>, JsonError> {
-    let doc = rune_json::parse(raw)?;
+pub fn parse_feed_node(root: Node<'_>) -> Vec<FeedItem> {
     let mut items = Vec::new();
-    if let Some(arr) = doc.root().iter_array() {
+    if let Some(arr) = root.iter_array() {
         for n in arr {
             let Some(id) = n.get("id").and_then(|v| v.as_i64()).map(|v| v.max(0) as u64) else {
                 continue;
@@ -597,5 +648,10 @@ pub fn feed_from_json(raw: &str) -> Result<Vec<FeedItem>, JsonError> {
             });
         }
     }
-    Ok(items)
+    items
+}
+
+pub fn feed_from_json(raw: &str) -> Result<Vec<FeedItem>, JsonError> {
+    let doc = rune_json::parse(raw)?;
+    Ok(parse_feed_node(doc.root()))
 }

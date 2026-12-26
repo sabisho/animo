@@ -12,14 +12,13 @@ use rune_core::fs::write_atomic;
 use rune_core::prefs::Prefs;
 
 use crate::cache_codec::{
-    browse_page_from_json, browse_page_to_json, character_detail_from_json,
-    character_detail_to_json, feed_from_json, feed_to_json, media_detail_from_json,
-    media_detail_to_json, staff_detail_from_json, staff_detail_to_json, studio_detail_from_json,
-    studio_detail_to_json,
+    parse_browse_page_node, parse_character_detail_node, parse_feed_node, parse_media_detail_node,
+    parse_staff_detail_node, parse_studio_detail_node, write_browse_page, write_character_detail,
+    write_feed, write_media_detail, write_staff_detail, write_studio_detail,
 };
 use crate::codec::{
-    CACHE_ENVELOPE_VERSION, settings_from_json, settings_to_json, synced_list_from_json,
-    synced_list_to_json, unwrap_cache_envelope, wrap_cache_envelope,
+    CACHE_ENVELOPE_VERSION, parse_synced_list_node, read_cache_envelope, settings_from_json,
+    settings_to_json, write_cache_envelope, write_synced_list,
 };
 use crate::model::{
     CharacterDetailData, FeedItem, Media, MediaDetailData, MediaStatus, MediaType, PageInfo,
@@ -181,24 +180,37 @@ fn sweep_dir_by_lru(
 }
 
 /// Manages platform directories, atomic settings (`Prefs`), and versioned atomic JSON/poster caches.
+///
+/// `prefs` is opened lazily so cache-only workers never re-read or parse `prefs.json` from disk.
 pub struct LocalStore {
     dirs: AppDirs,
-    prefs: Prefs,
+    prefs: Option<Prefs>,
 }
 
 impl LocalStore {
     /// Opens the user's real OS directories and `prefs.json` store (honouring `RUNE_DIRS_ROOT`).
     pub fn open_default() -> Option<Self> {
         let dirs = AppDirs::new(APP_ID)?;
-        let prefs = Prefs::open(APP_ID);
+        let prefs = Some(Prefs::open(APP_ID));
         Some(Self { dirs, prefs })
+    }
+
+    /// Opens only `AppDirs` without touching/parsing `prefs.json` on disk (fast path for
+    /// background cache and image workers).
+    pub fn open_cache_default() -> Option<Self> {
+        let dirs = AppDirs::new(APP_ID)?;
+        Some(Self { dirs, prefs: None })
     }
 
     /// Opens an isolated store rooted under `root` (used by tests and sandboxed runs).
     pub fn rooted(root: impl Into<PathBuf>) -> Self {
         let dirs = AppDirs::rooted(root, APP_ID);
-        let prefs = Prefs::at(dirs.config().join("prefs.json"));
+        let prefs = Some(Prefs::at(dirs.config().join("prefs.json")));
         Self { dirs, prefs }
+    }
+
+    fn ensure_prefs(&mut self) -> &mut Prefs {
+        self.prefs.get_or_insert_with(|| Prefs::open(APP_ID))
     }
 
     pub fn cache_dir(&self) -> PathBuf {
@@ -216,7 +228,8 @@ impl LocalStore {
     /// Loads persisted [`Settings`] from `rune_core::prefs::Prefs`, falling back to defaults.
     pub fn load_settings(&self) -> Settings {
         self.prefs
-            .get::<String>(PREFS_SETTINGS_KEY)
+            .as_ref()
+            .and_then(|p| p.get::<String>(PREFS_SETTINGS_KEY))
             .and_then(|raw| settings_from_json(&raw).ok())
             .unwrap_or_default()
     }
@@ -224,7 +237,7 @@ impl LocalStore {
     /// Persists [`Settings`] atomically via `rune_core::prefs::Prefs` (`rune_json` encoded).
     pub fn save_settings(&mut self, settings: &Settings) -> Result<(), String> {
         let encoded = settings_to_json(settings).map_err(|e| e.to_string())?;
-        self.prefs
+        self.ensure_prefs()
             .set(PREFS_SETTINGS_KEY, &encoded)
             .map_err(|e| format!("{e:?}"))
     }
@@ -242,17 +255,26 @@ impl LocalStore {
         std::fs::read_to_string(path).ok()
     }
 
-    fn write_enveloped(&self, rel_path: PathBuf, data_json: &str, fetched_at: u64) -> Result<(), String> {
+    fn write_enveloped_with(
+        &self,
+        rel_path: PathBuf,
+        fetched_at: u64,
+        write_data: impl FnOnce(&mut rune_json::JsonWriter<'_, String>) -> Result<(), rune_json::JsonError>,
+    ) -> Result<(), String> {
         if let Some(parent) = rel_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let wrapped = wrap_cache_envelope(fetched_at, data_json).map_err(|e| e.to_string())?;
+        let wrapped = write_cache_envelope(fetched_at, write_data).map_err(|e| e.to_string())?;
         write_atomic(&rel_path, wrapped.as_bytes()).map_err(|e| e.to_string())
     }
 
-    fn read_enveloped(&self, rel_path: PathBuf) -> Option<(u64, String)> {
+    fn read_enveloped_with<T>(
+        &self,
+        rel_path: PathBuf,
+        decode: impl FnOnce(rune_json::Node<'_>) -> Option<T>,
+    ) -> Option<(u64, T)> {
         let raw = std::fs::read_to_string(rel_path).ok()?;
-        unwrap_cache_envelope(&raw, CACHE_ENVELOPE_VERSION)
+        read_cache_envelope(&raw, CACHE_ENVELOPE_VERSION, decode)
     }
 
     /// Atomically writes URL-hashed poster/portrait bytes under `AppDirs::cache()/posters/<key>.img`.
@@ -341,8 +363,9 @@ impl LocalStore {
             MediaType::Anime => "synced_anime.json",
             MediaType::Manga => "synced_manga.json",
         };
-        let encoded = synced_list_to_json(items, custom_lists).map_err(|e| e.to_string())?;
-        self.write_enveloped(self.dirs.cache().join(name), &encoded, fetched_at)
+        self.write_enveloped_with(self.dirs.cache().join(name), fetched_at, |w| {
+            write_synced_list(w, items, custom_lists)
+        })
     }
 
     /// Loads previously cached AniList list items + custom list names, rejecting mismatched versions.
@@ -359,8 +382,10 @@ impl LocalStore {
             MediaType::Anime => "synced_anime.json",
             MediaType::Manga => "synced_manga.json",
         };
-        let (fetched_at, body) = self.read_enveloped(self.dirs.cache().join(name))?;
-        let (items, names) = synced_list_from_json(&body).ok()?;
+        let (fetched_at, (items, names)) =
+            self.read_enveloped_with(self.dirs.cache().join(name), |n| {
+                Some(parse_synced_list_node(n))
+            })?;
         Some((items, names, fetched_at))
     }
 
@@ -374,8 +399,7 @@ impl LocalStore {
     ) -> Result<(), String> {
         let dir = self.sub_cache_dir("browse");
         let path = dir.join(format!("p_{}.json", query_cache_hash(cache_key)));
-        let body = browse_page_to_json(items, info).map_err(|e| e.to_string())?;
-        self.write_enveloped(path, &body, fetched_at)?;
+        self.write_enveloped_with(path, fetched_at, |w| write_browse_page(w, items, info))?;
         let _ = sweep_dir_by_lru(&dir, unix_now_secs(), u64::MAX, BROWSE_DISK_MAX_FILES, 0);
         Ok(())
     }
@@ -384,8 +408,8 @@ impl LocalStore {
         let path = self
             .sub_cache_dir("browse")
             .join(format!("p_{}.json", query_cache_hash(cache_key)));
-        let (fetched_at, body) = self.read_enveloped(path)?;
-        let (items, info) = browse_page_from_json(&body).ok()?;
+        let (fetched_at, (items, info)) =
+            self.read_enveloped_with(path, |n| Some(parse_browse_page_node(n)))?;
         Some((items, info, fetched_at))
     }
 
@@ -398,16 +422,15 @@ impl LocalStore {
         let path = self
             .sub_cache_dir("detail")
             .join(format!("{media_id}.json"));
-        let body = media_detail_to_json(data).map_err(|e| e.to_string())?;
-        self.write_enveloped(path, &body, fetched_at)
+        self.write_enveloped_with(path, fetched_at, |w| write_media_detail(w, data))
     }
 
     pub fn load_media_detail(&self, media_id: i32) -> Option<(MediaDetailData, u64)> {
         let path = self
             .sub_cache_dir("detail")
             .join(format!("{media_id}.json"));
-        let (fetched_at, body) = self.read_enveloped(path)?;
-        let data = media_detail_from_json(&body).ok()?;
+        let (fetched_at, data) =
+            self.read_enveloped_with(path, |n| Some(parse_media_detail_node(n)))?;
         Some((data, fetched_at))
     }
 
@@ -420,16 +443,15 @@ impl LocalStore {
         let path = self
             .sub_cache_dir("character")
             .join(format!("{id}.json"));
-        let body = character_detail_to_json(data).map_err(|e| e.to_string())?;
-        self.write_enveloped(path, &body, fetched_at)
+        self.write_enveloped_with(path, fetched_at, |w| write_character_detail(w, data))
     }
 
     pub fn load_character_detail(&self, id: i32) -> Option<(CharacterDetailData, u64)> {
         let path = self
             .sub_cache_dir("character")
             .join(format!("{id}.json"));
-        let (fetched_at, body) = self.read_enveloped(path)?;
-        let data = character_detail_from_json(&body).ok()?;
+        let (fetched_at, data) =
+            self.read_enveloped_with(path, |n| Some(parse_character_detail_node(n)))?;
         Some((data, fetched_at))
     }
 
@@ -440,14 +462,13 @@ impl LocalStore {
         fetched_at: u64,
     ) -> Result<(), String> {
         let path = self.sub_cache_dir("staff").join(format!("{id}.json"));
-        let body = staff_detail_to_json(data).map_err(|e| e.to_string())?;
-        self.write_enveloped(path, &body, fetched_at)
+        self.write_enveloped_with(path, fetched_at, |w| write_staff_detail(w, data))
     }
 
     pub fn load_staff_detail(&self, id: i32) -> Option<(StaffDetailData, u64)> {
         let path = self.sub_cache_dir("staff").join(format!("{id}.json"));
-        let (fetched_at, body) = self.read_enveloped(path)?;
-        let data = staff_detail_from_json(&body).ok()?;
+        let (fetched_at, data) =
+            self.read_enveloped_with(path, |n| Some(parse_staff_detail_node(n)))?;
         Some((data, fetched_at))
     }
 
@@ -460,27 +481,29 @@ impl LocalStore {
         let path = self
             .sub_cache_dir("studio")
             .join(format!("s_{}.json", query_cache_hash(cache_key)));
-        let body = studio_detail_to_json(data).map_err(|e| e.to_string())?;
-        self.write_enveloped(path, &body, fetched_at)
+        self.write_enveloped_with(path, fetched_at, |w| write_studio_detail(w, data))
     }
 
     pub fn load_studio_detail(&self, cache_key: &str) -> Option<(StudioDetailData, u64)> {
         let path = self
             .sub_cache_dir("studio")
             .join(format!("s_{}.json", query_cache_hash(cache_key)));
-        let (fetched_at, body) = self.read_enveloped(path)?;
-        let data = studio_detail_from_json(&body).ok()?;
+        let (fetched_at, data) =
+            self.read_enveloped_with(path, |n| Some(parse_studio_detail_node(n)))?;
         Some((data, fetched_at))
     }
 
     pub fn save_feed(&self, items: &[FeedItem], fetched_at: u64) -> Result<(), String> {
-        let body = feed_to_json(items).map_err(|e| e.to_string())?;
-        self.write_enveloped(self.dirs.cache().join("feed.json"), &body, fetched_at)
+        self.write_enveloped_with(self.dirs.cache().join("feed.json"), fetched_at, |w| {
+            write_feed(w, items)
+        })
     }
 
     pub fn load_feed(&self) -> Option<(Vec<FeedItem>, u64)> {
-        let (fetched_at, body) = self.read_enveloped(self.dirs.cache().join("feed.json"))?;
-        let items = feed_from_json(&body).ok()?;
+        let (fetched_at, items) =
+            self.read_enveloped_with(self.dirs.cache().join("feed.json"), |n| {
+                Some(parse_feed_node(n))
+            })?;
         Some((items, fetched_at))
     }
 
@@ -510,6 +533,7 @@ impl LocalStore {
 mod tests {
     use super::*;
     use std::time::Duration;
+    use crate::codec::{unwrap_cache_envelope, wrap_cache_envelope};
     use crate::model::{DensityChoice, ScoreFormat, ThemeChoice, TitleLang};
 
     fn unique_temp_dir(tag: &str) -> PathBuf {

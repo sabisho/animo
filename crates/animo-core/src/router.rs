@@ -1,5 +1,6 @@
 //! Application routing and `NavStack` history with scroll-offset & tab restoration.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Active sub-tab on the Media Detail dossier.
@@ -28,20 +29,27 @@ pub enum Route {
 }
 
 impl Route {
+    /// Zero-allocation logical route key for top-level routes (`Cow::Borrowed`), formatted for
+    /// dossiers (`Cow::Owned`).
+    #[inline]
+    pub fn route_key_cow(self) -> Cow<'static, str> {
+        match self {
+            Self::MyList => Cow::Borrowed("my_list"),
+            Self::Browse => Cow::Borrowed("browse"),
+            Self::Schedule => Cow::Borrowed("schedule"),
+            Self::Stats => Cow::Borrowed("stats"),
+            Self::Feed => Cow::Borrowed("feed"),
+            Self::Settings => Cow::Borrowed("settings"),
+            Self::Detail { media_id } => Cow::Owned(format!("detail:{media_id}")),
+            Self::Character { id } => Cow::Owned(format!("character:{id}")),
+            Self::Staff { id } => Cow::Owned(format!("staff:{id}")),
+            Self::Studio { id } => Cow::Owned(format!("studio:{id}")),
+        }
+    }
+
     /// Stable logical route key independent of any UI library.
     pub fn route_key(self) -> String {
-        match self {
-            Self::MyList => "my_list".to_owned(),
-            Self::Browse => "browse".to_owned(),
-            Self::Schedule => "schedule".to_owned(),
-            Self::Stats => "stats".to_owned(),
-            Self::Feed => "feed".to_owned(),
-            Self::Settings => "settings".to_owned(),
-            Self::Detail { media_id } => format!("detail:{media_id}"),
-            Self::Character { id } => format!("character:{id}"),
-            Self::Staff { id } => format!("staff:{id}"),
-            Self::Studio { id } => format!("studio:{id}"),
-        }
+        self.route_key_cow().into_owned()
     }
 
     /// Canonical display label for this route.

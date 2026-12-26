@@ -258,13 +258,13 @@ pub fn run() {
                 let is_snap = std::env::args().any(|a| a.starts_with("--snap"));
                 if !is_snap {
                     let _ = rune::task::spawn("animo-poster-sweep", || {
-                        if let Some(store) = animo_core::LocalStore::open_default() {
+                        if let Some(store) = animo_core::LocalStore::open_cache_default() {
                             let _ = store.sweep_poster_cache();
                         }
                     });
                     let sender_cache = host.ui.bg.clone();
                     let _ = rune::task::spawn("animo-load-cached-lists", move || {
-                        let Some(store) = animo_core::LocalStore::open_default() else {
+                        let Some(store) = animo_core::LocalStore::open_cache_default() else {
                             return;
                         };
                         for mt in [animo_core::MediaType::Anime, animo_core::MediaType::Manga] {
@@ -285,6 +285,7 @@ pub fn run() {
                 }
                 if !is_snap && !host.core.settings.offline_read_only {
                     let sender = host.ui.bg.clone();
+                    let token_cache = host.ui.token_cache.clone();
                     let _ = rune::task::spawn("animo-restore-session", move || {
                         let creds = rune::credentials::Credentials::system();
                         let Ok(Some(cred)) = creds.read_account(
@@ -303,9 +304,12 @@ pub fn run() {
                         let mut client = animo_core::AniListClient::new(Some(
                             std::sync::Arc::new(animo_tls::NativeTlsConnector),
                         ));
-                        client.set_bearer_token(Some(secret));
+                        client.set_bearer_token(Some(secret.clone()));
                         match client.fetch_viewer(false) {
                             Ok(viewer) => {
+                                if let Ok(mut guard) = token_cache.lock() {
+                                    *guard = Some(secret);
+                                }
                                 sender.send(shell::BgEvent::AuthVerified {
                                     username: viewer.name,
                                     viewer_id: viewer.id,
@@ -314,6 +318,9 @@ pub fn run() {
                                 });
                             }
                             Err(animo_core::ApiError::Unauthorized) => {
+                                if let Ok(mut guard) = token_cache.lock() {
+                                    *guard = None;
+                                }
                                 let _ = creds.delete_account(
                                     animo_core::CREDENTIAL_SERVICE,
                                     animo_core::CREDENTIAL_ACCOUNT,
@@ -323,7 +330,12 @@ pub fn run() {
                                         .to_owned(),
                                 ));
                             }
-                            Err(_) => {}
+                            Err(_) => {
+                                // Still cache the token locally so retries avoid hitting D-Bus.
+                                if let Ok(mut guard) = token_cache.lock() {
+                                    *guard = Some(secret);
+                                }
+                            }
                         }
                     });
                 }

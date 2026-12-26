@@ -22,7 +22,7 @@ use animo_tls::NativeTlsConnector;
 use rune_base64::URL_SAFE_NO_PAD;
 use rune_sha::constant_time_eq;
 
-use crate::shell::{BgEvent, BgQueue};
+use crate::shell::{BgEvent, BgQueue, SessionTokenCache};
 
 const MAX_REQ_BYTES: usize = 16 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(300);
@@ -99,9 +99,11 @@ fn write_http(
     let _ = stream.flush();
 }
 
-/// Starts the single-use loopback listener on `127.0.0.1:19876` off the UI thread.
+/// Starts the single-use loopback listener on `127.0.0.1:19876` on a dedicated `rune::task::serve`
+/// thread so it never occupies one of Rune's shared `task::spawn` pool workers while waiting.
 pub fn spawn_loopback_listener(
     sender: BgQueue,
+    token_cache: SessionTokenCache,
     offline_read_only: bool,
     cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -113,7 +115,11 @@ pub fn spawn_loopback_listener(
         .trim_end_matches("/callback")
         .to_owned();
 
-    let _ = rune::task::spawn("animo-oauth-loopback", move || {
+    let (trigger_tx, trigger_rx) = std::sync::mpsc::channel::<()>();
+    let _ = trigger_tx.send(());
+    drop(trigger_tx);
+
+    rune::task::serve("animo-oauth-loopback", trigger_rx, move |()| {
         let _ = listener.set_nonblocking(true);
         let deadline = Instant::now() + TIMEOUT;
         let html = callback_html(&nonce);
@@ -121,7 +127,7 @@ pub fn spawn_loopback_listener(
 
         while Instant::now() < deadline {
             if cancel.load(Ordering::Relaxed) {
-                return;
+                return std::ops::ControlFlow::Break(());
             }
             match listener.accept() {
                 Ok((mut stream, _)) => {
@@ -187,7 +193,7 @@ pub fn spawn_loopback_listener(
                                     "invalid token",
                                 );
                                 sender.send(BgEvent::AuthFailed(msg));
-                                return;
+                                return std::ops::ControlFlow::Break(());
                             }
                         };
                         write_http(&mut stream, "200 OK", "text/plain", "", "ok");
@@ -206,7 +212,10 @@ pub fn spawn_loopback_listener(
                                     sender.send(BgEvent::AuthFailed(format!(
                                         "Could not save session securely: {err}"
                                     )));
-                                    return;
+                                    return std::ops::ControlFlow::Break(());
+                                }
+                                if let Ok(mut guard) = token_cache.lock() {
+                                    *guard = Some(token);
                                 }
                                 sender.send(BgEvent::AuthVerified {
                                     username: viewer.name,
@@ -219,7 +228,7 @@ pub fn spawn_loopback_listener(
                                 sender.send(BgEvent::AuthFailed(err.to_string()));
                             }
                         }
-                        return;
+                        return std::ops::ControlFlow::Break(());
                     }
                     write_http(&mut stream, "404 Not Found", "text/plain", "", "not found");
                 }
@@ -234,7 +243,9 @@ pub fn spawn_loopback_listener(
                 "Sign-in timed out. Please try again.".to_owned(),
             ));
         }
-    });
+        std::ops::ControlFlow::Break(())
+    })
+    .map_err(|e| format!("Could not spawn local sign-in listener: {e}"))?;
 
     Ok(())
 }

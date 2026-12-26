@@ -77,22 +77,15 @@ pub fn settings_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: B
                     viewer_id,
                     ..
                 } => {
-                    let anime_count = s
-                        .core
-                        .media
-                        .iter()
-                        .filter(|m| {
-                            m.media_type == animo_core::MediaType::Anime && m.list_entry.is_some()
-                        })
-                        .count();
-                    let manga_count = s
-                        .core
-                        .media
-                        .iter()
-                        .filter(|m| {
-                            m.media_type == animo_core::MediaType::Manga && m.list_entry.is_some()
-                        })
-                        .count();
+                    let (mut anime_count, mut manga_count) = (0usize, 0usize);
+                    for m in &s.core.media {
+                        if m.list_entry.is_some() {
+                            match m.media_type {
+                                animo_core::MediaType::Anime => anime_count += 1,
+                                animo_core::MediaType::Manga => manga_count += 1,
+                            }
+                        }
+                    }
                     let initial = username
                         .chars()
                         .next()
