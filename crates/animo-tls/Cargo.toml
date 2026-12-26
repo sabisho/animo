@@ -1,0 +1,16 @@
+[package]
+name = "animo-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Isolated OS-native TlsConnector for rune-http (ported from anomalyco/rune rune-update)."
+
+# Confines FFI to this small crate so `animo-core`, `animo-ui-neobrutalism`, and `animo-app`
+# stay `#![forbid(unsafe_code)]`. Zero `rustls`, zero `ring`, zero `openssl-sys`.
+[dependencies]
+rune-http = { workspace = true }
+
+# `libc` is already in Cargo.lock via `rune-core` and `rune-rand` — used only for runtime `dlopen`
+# of the host OS OpenSSL library (`libssl.so.3` / `libssl.so.1.1` / `libssl.so`).
+[target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
+libc = "0.2"

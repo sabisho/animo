@@ -1,0 +1,18 @@
+[package]
+name = "animo-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Headless, design-system-agnostic core domain, routing, state, actions, helpers, and codec for Animo."
+
+# Architectural boundary: animo-core MUST NEVER depend on `rune` (UI/GPU/windowing)
+# or any UI skin library (`neo_brutalism_rune`, etc.).
+[dependencies]
+rune-base64 = { workspace = true }
+rune-core = { workspace = true }
+rune-http = { workspace = true }
+rune-json = { workspace = true }
+rune-rand = { workspace = true }
+rune-sha = { workspace = true }
+rune-time = { workspace = true }
+rune-url = { workspace = true }

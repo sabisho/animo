@@ -1,0 +1,15 @@
+[package]
+name = "animo-ui-neobrutalism"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Swappable Neo-Brutalism v3.2 UI skin for Animo built on anomalyco/rune + neo_brutalism_rune."
+
+[dependencies]
+animo-core = { workspace = true }
+animo-tls = { workspace = true }
+rune = { workspace = true }
+rune-base64 = { workspace = true }
+rune-rand = { workspace = true }
+rune-sha = { workspace = true }
+neo_brutalism_rune = { workspace = true }

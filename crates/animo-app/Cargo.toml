@@ -1,0 +1,20 @@
+[package]
+name = "animo-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Thin binary composition root selecting which swappable Animo UI skin crate to run."
+
+[[bin]]
+name = "animo"
+path = "src/main.rs"
+
+[features]
+default = ["ui-neobrutalism"]
+ui-neobrutalism = ["dep:animo-ui-neobrutalism"]
+# Future skins slot in here with zero changes to animo-core:
+# ui-minimal = ["dep:animo-ui-minimal"]
+
+[dependencies]
+animo-core = { workspace = true }
+animo-ui-neobrutalism = { workspace = true, optional = true }

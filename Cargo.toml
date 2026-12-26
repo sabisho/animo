@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/animo-core",
+    "crates/animo-tls",
+    "crates/animo-ui-neobrutalism",
+    "crates/animo-app",
+]
+default-members = ["crates/animo-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+
+# GOLDEN RULE: 100% Rune-native dependencies only.
+# Check docs/RUNE_NATIVE_APIS.md and `$RUNE_CHECKOUT_DIR/crates/` before adding ANY crate.
+# Every Rune sibling crate MUST share the exact same git URL and rev.
+[workspace.dependencies]
+animo-core = { path = "crates/animo-core" }
+animo-tls = { path = "crates/animo-tls" }
+animo-ui-neobrutalism = { path = "crates/animo-ui-neobrutalism" }
+
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-base64 = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-http = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-json = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-rand = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-sha = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-time = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-url = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+neo_brutalism_rune = { git = "https://github.com/sabisho/neobrutalist-rune.git", tag = "v1.1.1" }
