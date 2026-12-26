@@ -46,6 +46,7 @@ pub enum RemoteMutation {
     },
     ToggleLike {
         id: u64,
+        server_id: u64,
         rollback_liked: bool,
         rollback_count: u32,
     },
@@ -55,6 +56,10 @@ pub enum RemoteMutation {
     UpdateCustomLists {
         lists: Vec<CustomList>,
         rollback: Vec<CustomList>,
+        anime_lists: Option<Vec<String>>,
+        manga_lists: Option<Vec<String>>,
+        rollback_anime: Option<Vec<String>>,
+        rollback_manga: Option<Vec<String>>,
     },
 }
 
@@ -150,6 +155,7 @@ pub const TOGGLE_LIKE_MUTATION: &str = r#"
 mutation ToggleLike($id: Int, $type: LikeableType) {
   ToggleLike(id: $id, type: $type) {
     ... on TextActivity { id likeCount isLiked }
+    ... on ListActivity { id likeCount isLiked }
   }
 }
 "#;
@@ -374,8 +380,8 @@ pub fn execute_remote_mutation(
                 rate_limit: resp.rate_limit,
             })
         }
-        RemoteMutation::ToggleLike { id, .. } => {
-            let vars = encode_toggle_like_vars(*id)?;
+        RemoteMutation::ToggleLike { id, server_id, .. } => {
+            let vars = encode_toggle_like_vars(*server_id)?;
             let resp = client.execute(TOGGLE_LIKE_MUTATION, Some(&vars), offline_read_only)?;
             let (like_count, is_liked) = rune_json::parse(&resp.body)
                 .ok()
@@ -405,8 +411,17 @@ pub fn execute_remote_mutation(
                 rate_limit: resp.rate_limit,
             })
         }
-        RemoteMutation::UpdateCustomLists { lists, .. } => {
-            let vars = encode_update_custom_lists_vars(lists)?;
+        RemoteMutation::UpdateCustomLists {
+            lists,
+            anime_lists,
+            manga_lists,
+            ..
+        } => {
+            let vars = encode_update_custom_lists_vars_split(
+                lists,
+                anime_lists.as_deref(),
+                manga_lists.as_deref(),
+            )?;
             let resp =
                 client.execute(UPDATE_USER_CUSTOM_LISTS_MUTATION, Some(&vars), offline_read_only)?;
             Ok(MutationResult::CustomListsUpdated {
@@ -416,27 +431,49 @@ pub fn execute_remote_mutation(
     }
 }
 
-/// Encodes variables for [`UPDATE_USER_CUSTOM_LISTS_MUTATION`], updating `customLists` on both
-/// `animeListOptions` and `mangaListOptions`.
-pub fn encode_update_custom_lists_vars(lists: &[CustomList]) -> Result<String, ApiError> {
+/// Encodes variables for [`UPDATE_USER_CUSTOM_LISTS_MUTATION`], preserving distinct Anime vs
+/// Manga custom lists when supplied (omitting options that have no explicit change/override).
+pub fn encode_update_custom_lists_vars_split(
+    fallback_lists: &[CustomList],
+    anime_lists: Option<&[String]>,
+    manga_lists: Option<&[String]>,
+) -> Result<String, ApiError> {
     let mut out = String::new();
     let mut w = JsonWriter::compact(&mut out);
     let map_err = |e: rune_json::JsonError| ApiError::Json(e.to_string());
     w.begin_object().map_err(map_err)?;
-    for key in ["animeOptions", "mangaOptions"] {
+    let write_opt = |w: &mut JsonWriter<'_, String>, key: &str, names: &[String]| {
         w.key(key).map_err(map_err)?;
         w.begin_object().map_err(map_err)?;
         w.key("customLists").map_err(map_err)?;
         w.begin_array().map_err(map_err)?;
-        for item in lists {
-            w.str(&item.name).map_err(map_err)?;
+        for name in names {
+            w.str(name).map_err(map_err)?;
         }
         w.end_array().map_err(map_err)?;
         w.end_object().map_err(map_err)?;
+        Ok::<(), ApiError>(())
+    };
+    let fallback_names: Vec<String> = fallback_lists.iter().map(|l| l.name.clone()).collect();
+    if let Some(a) = anime_lists {
+        write_opt(&mut w, "animeOptions", a)?;
+    } else if manga_lists.is_none() {
+        write_opt(&mut w, "animeOptions", &fallback_names)?;
+    }
+    if let Some(m) = manga_lists {
+        write_opt(&mut w, "mangaOptions", m)?;
+    } else if anime_lists.is_none() {
+        write_opt(&mut w, "mangaOptions", &fallback_names)?;
     }
     w.end_object().map_err(map_err)?;
     w.finish().map_err(map_err)?;
     Ok(out)
+}
+
+/// Encodes variables for [`UPDATE_USER_CUSTOM_LISTS_MUTATION`], updating `customLists` on both
+/// `animeListOptions` and `mangaListOptions`.
+pub fn encode_update_custom_lists_vars(lists: &[CustomList]) -> Result<String, ApiError> {
+    encode_update_custom_lists_vars_split(lists, None, None)
 }
 
 /// Encodes variables for [`SAVE_TEXT_ACTIVITY_MUTATION`].
@@ -534,6 +571,32 @@ mod tests {
                 .and_then(|a| a.iter_array())
                 .map(|it| it.filter_map(|x| x.as_str()).collect::<Vec<_>>()),
             Some(vec!["Cozy", "Rewatch"])
+        );
+
+        let split_raw = encode_update_custom_lists_vars_split(
+            &[],
+            Some(&["AnimeOnly".to_owned()]),
+            Some(&["MangaOnly".to_owned()]),
+        )
+        .expect("split custom lists vars");
+        let split_doc = rune_json::parse(&split_raw).expect("valid split json");
+        assert_eq!(
+            split_doc
+                .root()
+                .get("animeOptions")
+                .and_then(|o| o.get("customLists"))
+                .and_then(|a| a.iter_array())
+                .map(|it| it.filter_map(|x| x.as_str()).collect::<Vec<_>>()),
+            Some(vec!["AnimeOnly"])
+        );
+        assert_eq!(
+            split_doc
+                .root()
+                .get("mangaOptions")
+                .and_then(|o| o.get("customLists"))
+                .and_then(|a| a.iter_array())
+                .map(|it| it.filter_map(|x| x.as_str()).collect::<Vec<_>>()),
+            Some(vec!["MangaOnly"])
         );
     }
 }

@@ -255,38 +255,6 @@ pub fn parse_synced_list_node(root: rune_json::Node<'_>) -> (Vec<Media>, Vec<Str
     (items, custom_lists)
 }
 
-/// Wraps an already-encoded JSON `data` payload inside a versioned cache envelope.
-pub fn wrap_cache_envelope(fetched_at: u64, data_json: &str) -> Result<String, rune_json::JsonError> {
-    let data_doc = rune_json::parse(data_json)?;
-    let mut out = String::new();
-    let mut w = rune_json::JsonWriter::compact(&mut out);
-    w.begin_object()?;
-    w.field_i64("v", CACHE_ENVELOPE_VERSION as i64)?;
-    w.field_i64("fetched_at", fetched_at as i64)?;
-    w.key("data")?;
-    w.node(data_doc.root())?;
-    w.end_object()?;
-    w.finish()?;
-    Ok(out)
-}
-
-/// Validates envelope schema version and extracts `(fetched_at, data_json)` if matching.
-pub fn unwrap_cache_envelope(raw: &str, expected_v: u32) -> Option<(u64, String)> {
-    let doc = rune_json::parse(raw).ok()?;
-    let root = doc.root();
-    let v = root.get("v")?.as_i64()?;
-    if v != expected_v as i64 {
-        return None;
-    }
-    let fetched_at = root.get("fetched_at")?.as_i64()?.max(0) as u64;
-    let data_node = root.get("data")?;
-    let mut out = String::new();
-    let mut w = rune_json::JsonWriter::compact(&mut out);
-    w.node(data_node).ok()?;
-    w.finish().ok()?;
-    Some((fetched_at, out))
-}
-
 pub(crate) fn write_simple_date_obj(
     w: &mut rune_json::JsonWriter<'_, String>,
     d: SimpleDate,
@@ -386,18 +354,6 @@ pub(crate) fn write_media_obj(
         w.end_object()?;
     }
     w.end_object()
-}
-
-/// Encodes synced [`Media`] items and custom list names as compact RFC 8259 JSON via `rune_json`.
-pub fn synced_list_to_json(
-    items: &[Media],
-    custom_lists: &[String],
-) -> Result<String, rune_json::JsonError> {
-    let mut out = String::with_capacity(items.len() * 256 + 64);
-    let mut w = rune_json::JsonWriter::compact(&mut out);
-    write_synced_list(&mut w, items, custom_lists)?;
-    w.finish()?;
-    Ok(out)
 }
 
 pub(crate) fn parse_simple_date(n: rune_json::Node<'_>) -> Option<SimpleDate> {
@@ -551,19 +507,13 @@ pub(crate) fn parse_media_obj(n: rune_json::Node<'_>) -> Option<Media> {
         cover_url: n
             .get("cover_url")
             .and_then(|v| v.as_str())
-            .filter(|s| s.starts_with("https://"))
+            .filter(|s| crate::api::is_safe_https_url(s))
             .map(str::to_owned),
         genres,
         tags: Vec::new(),
         next_airing,
         list_entry,
     })
-}
-
-/// Decodes synced [`Media`] items and custom list names written by [`synced_list_to_json`].
-pub fn synced_list_from_json(raw: &str) -> Result<(Vec<Media>, Vec<String>), rune_json::JsonError> {
-    let doc = rune_json::parse(raw)?;
-    Ok(parse_synced_list_node(doc.root()))
 }
 
 #[cfg(test)]

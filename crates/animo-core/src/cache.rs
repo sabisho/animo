@@ -3,7 +3,7 @@
 //!
 //! Zero `directories`, zero `tempfile`, zero `serde`, zero `sha2`.
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,6 +32,70 @@ const PREFS_SETTINGS_KEY: &str = "animo_settings_json";
 
 /// Maximum number of recent `Browse` query pages persisted on disk.
 pub const BROWSE_DISK_MAX_FILES: usize = 20;
+
+/// Maximum number of detail/entity JSON files retained per directory (`detail/`, `character/`,
+/// `staff/`, `studio/`).
+pub const DETAIL_DISK_MAX_FILES: usize = 128;
+
+/// Maximum age since last modification for detail/entity JSON files (`30 days`).
+pub const DETAIL_DISK_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// Maximum size for a single cached JSON envelope read from disk (`16 MiB`).
+pub const MAX_CACHE_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum size for a single cached image file read from disk (`16 MiB`).
+pub const MAX_CACHED_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Minimum age before updating a poster file's `mtime` on cache read (`24 hours`).
+pub const POSTER_TOUCH_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+/// Validates a public cache/image stem key against path traversal and control characters.
+fn is_safe_cache_key(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
+
+#[cfg(unix)]
+fn set_dir_mode_0700(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn set_dir_mode_0700(_dir: &Path) {}
+
+#[cfg(unix)]
+fn set_file_mode_0600(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_file_mode_0600(_path: &Path) {}
+
+fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    set_dir_mode_0700(dir);
+    Ok(())
+}
+
+fn write_atomic_in_dir(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match write_atomic(path, bytes) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                ensure_private_dir(parent)?;
+            }
+            write_atomic(path, bytes)
+        }
+        Err(e) => Err(e),
+    }
+}
 
 /// Maximum disk usage for `cache/posters/` before LRU eviction kicks in (`100 MiB`).
 pub const POSTER_CACHE_MAX_BYTES: u64 = 100 * 1024 * 1024;
@@ -119,7 +183,25 @@ pub fn entity_cache_key(prefix: &str, id: i32, url: &str) -> String {
     format!("{prefix}_{id}_{}", short_url_hash(url))
 }
 
-fn touch_mtime(path: &Path) {
+fn touch_mtime_if_stale(path: &Path, now_secs: u64) {
+    // Use symlink_metadata so we never follow symlinks.
+    // Note: without `libc` (strictly zero-extra-crate + `#![forbid(unsafe_code)]`), we cannot
+    // pass `O_NOFOLLOW` to `OpenOptions::custom_flags`; checking `symlink_metadata()` rejects
+    // symlink targets cleanly in normal operation.
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return;
+    }
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    if now_secs.saturating_sub(mtime_secs) < POSTER_TOUCH_INTERVAL_SECS {
+        return;
+    }
     if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
         let _ = file.set_modified(SystemTime::now());
     }
@@ -138,11 +220,14 @@ fn sweep_dir_by_lru(
     let mut entries: Vec<(PathBuf, u64, u64)> = Vec::new(); // (path, mtime_secs, size)
     let mut removed = 0;
     for entry in rd.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() || ft.is_symlink() {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
         let size = meta.len();
@@ -244,28 +329,49 @@ impl LocalStore {
 
     /// Atomically writes a named JSON cache file inside `AppDirs::cache()`.
     pub fn write_cache_json(&self, name: &str, json_body: &str) -> io::Result<PathBuf> {
+        if !is_safe_cache_key(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid cache key",
+            ));
+        }
         let path = self.dirs.cache().join(format!("{name}.json"));
-        write_atomic(&path, json_body.as_bytes())?;
+        write_atomic_in_dir(&path, json_body.as_bytes())?;
         Ok(path)
     }
 
-    /// Reads a cached JSON file from `AppDirs::cache()`, if present.
+    /// Reads a cached JSON file from `AppDirs::cache()`, if present (rejecting symlinks/oversized).
     pub fn read_cache_json(&self, name: &str) -> Option<String> {
+        if !is_safe_cache_key(name) {
+            return None;
+        }
         let path = self.dirs.cache().join(format!("{name}.json"));
-        std::fs::read_to_string(path).ok()
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.file_type().is_file() || meta.file_type().is_symlink() || meta.len() > MAX_CACHE_JSON_BYTES {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+        file.take(MAX_CACHE_JSON_BYTES + 1).read_to_end(&mut buf).ok()?;
+        if buf.len() as u64 > MAX_CACHE_JSON_BYTES {
+            return None;
+        }
+        String::from_utf8(buf).ok()
     }
 
     fn write_enveloped_with(
         &self,
         rel_path: PathBuf,
         fetched_at: u64,
+        sensitive: bool,
         write_data: impl FnOnce(&mut rune_json::JsonWriter<'_, String>) -> Result<(), rune_json::JsonError>,
     ) -> Result<(), String> {
-        if let Some(parent) = rel_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
         let wrapped = write_cache_envelope(fetched_at, write_data).map_err(|e| e.to_string())?;
-        write_atomic(&rel_path, wrapped.as_bytes()).map_err(|e| e.to_string())
+        write_atomic_in_dir(&rel_path, wrapped.as_bytes()).map_err(|e| e.to_string())?;
+        if sensitive {
+            set_file_mode_0600(&rel_path);
+        }
+        Ok(())
     }
 
     fn read_enveloped_with<T>(
@@ -273,33 +379,54 @@ impl LocalStore {
         rel_path: PathBuf,
         decode: impl FnOnce(rune_json::Node<'_>) -> Option<T>,
     ) -> Option<(u64, T)> {
-        let raw = std::fs::read_to_string(rel_path).ok()?;
+        let file = std::fs::File::open(rel_path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_CACHE_JSON_BYTES {
+            return None;
+        }
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+        file.take(MAX_CACHE_JSON_BYTES + 1).read_to_end(&mut buf).ok()?;
+        if buf.len() as u64 > MAX_CACHE_JSON_BYTES {
+            return None;
+        }
+        let raw = String::from_utf8(buf).ok()?;
         read_cache_envelope(&raw, CACHE_ENVELOPE_VERSION, decode)
     }
 
     /// Atomically writes URL-hashed poster/portrait bytes under `AppDirs::cache()/posters/<key>.img`.
     pub fn write_named_image_bytes(&self, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-        let dir = self.poster_cache_dir();
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{name}.img"));
-        write_atomic(&path, bytes)?;
+        if !is_safe_cache_key(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid image cache key",
+            ));
+        }
+        let path = self.poster_cache_dir().join(format!("{name}.img"));
+        write_atomic_in_dir(&path, bytes)?;
         Ok(path)
     }
 
-    /// Reads URL-hashed poster/portrait bytes and refreshes `mtime` for LRU tracking.
+    /// Reads URL-hashed poster/portrait bytes (rejecting symlinks/oversized) and refreshes
+    /// `mtime` at most once per 24h for LRU.
     pub fn read_named_image_bytes(&self, name: &str) -> Option<Vec<u8>> {
+        if !is_safe_cache_key(name) {
+            return None;
+        }
         let path = self.poster_cache_dir().join(format!("{name}.img"));
-        let bytes = std::fs::read(&path).ok()?;
-        touch_mtime(&path);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.file_type().is_file() || meta.file_type().is_symlink() || meta.len() > MAX_CACHED_IMAGE_BYTES {
+            return None;
+        }
+        let file = std::fs::File::open(&path).ok()?;
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(2 * 1024 * 1024));
+        file.take(MAX_CACHED_IMAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_CACHED_IMAGE_BYTES {
+            return None;
+        }
+        touch_mtime_if_stale(&path, unix_now_secs());
         Some(bytes)
-    }
-
-    pub fn write_poster_bytes(&self, media_id: i32, bytes: &[u8]) -> io::Result<PathBuf> {
-        self.write_named_image_bytes(&format!("{media_id}"), bytes)
-    }
-
-    pub fn read_poster_bytes(&self, media_id: i32) -> Option<Vec<u8>> {
-        self.read_named_image_bytes(&format!("{media_id}"))
     }
 
     pub fn write_poster_bytes_for_url(
@@ -342,6 +469,31 @@ impl LocalStore {
         )
     }
 
+    /// Lazy startup sweep capping `cache/browse/` and entity/detail subdirectories.
+    pub fn sweep_metadata_caches(&self) -> usize {
+        set_dir_mode_0700(self.dirs.cache());
+        let now = unix_now_secs();
+        let mut removed = sweep_dir_by_lru(
+            &self.sub_cache_dir("browse"),
+            now,
+            u64::MAX,
+            BROWSE_DISK_MAX_FILES,
+            DETAIL_DISK_MAX_AGE_SECS,
+        );
+        for sub in ["detail", "character", "staff", "studio"] {
+            let dir = self.sub_cache_dir(sub);
+            set_dir_mode_0700(&dir);
+            removed += sweep_dir_by_lru(
+                &dir,
+                now,
+                u64::MAX,
+                DETAIL_DISK_MAX_FILES,
+                DETAIL_DISK_MAX_AGE_SECS,
+            );
+        }
+        removed
+    }
+
     /// Atomically persists synced AniList list items + custom list names inside a versioned envelope.
     pub fn save_synced_list(
         &self,
@@ -363,7 +515,7 @@ impl LocalStore {
             MediaType::Anime => "synced_anime.json",
             MediaType::Manga => "synced_manga.json",
         };
-        self.write_enveloped_with(self.dirs.cache().join(name), fetched_at, |w| {
+        self.write_enveloped_with(self.dirs.cache().join(name), fetched_at, true, |w| {
             write_synced_list(w, items, custom_lists)
         })
     }
@@ -389,7 +541,7 @@ impl LocalStore {
         Some((items, names, fetched_at))
     }
 
-    /// Persists a `Browse` page inside a versioned envelope and trims `cache/browse/` to 20 files.
+    /// Persists a `Browse` page inside a versioned envelope (swept at startup off-UI).
     pub fn save_browse_page(
         &self,
         cache_key: &str,
@@ -399,9 +551,7 @@ impl LocalStore {
     ) -> Result<(), String> {
         let dir = self.sub_cache_dir("browse");
         let path = dir.join(format!("p_{}.json", query_cache_hash(cache_key)));
-        self.write_enveloped_with(path, fetched_at, |w| write_browse_page(w, items, info))?;
-        let _ = sweep_dir_by_lru(&dir, unix_now_secs(), u64::MAX, BROWSE_DISK_MAX_FILES, 0);
-        Ok(())
+        self.write_enveloped_with(path, fetched_at, false, |w| write_browse_page(w, items, info))
     }
 
     pub fn load_browse_page(&self, cache_key: &str) -> Option<(Vec<Media>, PageInfo, u64)> {
@@ -422,7 +572,7 @@ impl LocalStore {
         let path = self
             .sub_cache_dir("detail")
             .join(format!("{media_id}.json"));
-        self.write_enveloped_with(path, fetched_at, |w| write_media_detail(w, data))
+        self.write_enveloped_with(path, fetched_at, false, |w| write_media_detail(w, data))
     }
 
     pub fn load_media_detail(&self, media_id: i32) -> Option<(MediaDetailData, u64)> {
@@ -443,7 +593,7 @@ impl LocalStore {
         let path = self
             .sub_cache_dir("character")
             .join(format!("{id}.json"));
-        self.write_enveloped_with(path, fetched_at, |w| write_character_detail(w, data))
+        self.write_enveloped_with(path, fetched_at, false, |w| write_character_detail(w, data))
     }
 
     pub fn load_character_detail(&self, id: i32) -> Option<(CharacterDetailData, u64)> {
@@ -462,7 +612,7 @@ impl LocalStore {
         fetched_at: u64,
     ) -> Result<(), String> {
         let path = self.sub_cache_dir("staff").join(format!("{id}.json"));
-        self.write_enveloped_with(path, fetched_at, |w| write_staff_detail(w, data))
+        self.write_enveloped_with(path, fetched_at, false, |w| write_staff_detail(w, data))
     }
 
     pub fn load_staff_detail(&self, id: i32) -> Option<(StaffDetailData, u64)> {
@@ -481,7 +631,7 @@ impl LocalStore {
         let path = self
             .sub_cache_dir("studio")
             .join(format!("s_{}.json", query_cache_hash(cache_key)));
-        self.write_enveloped_with(path, fetched_at, |w| write_studio_detail(w, data))
+        self.write_enveloped_with(path, fetched_at, false, |w| write_studio_detail(w, data))
     }
 
     pub fn load_studio_detail(&self, cache_key: &str) -> Option<(StudioDetailData, u64)> {
@@ -494,7 +644,7 @@ impl LocalStore {
     }
 
     pub fn save_feed(&self, items: &[FeedItem], fetched_at: u64) -> Result<(), String> {
-        self.write_enveloped_with(self.dirs.cache().join("feed.json"), fetched_at, |w| {
+        self.write_enveloped_with(self.dirs.cache().join("feed.json"), fetched_at, true, |w| {
             write_feed(w, items)
         })
     }
@@ -507,13 +657,23 @@ impl LocalStore {
         Some((items, fetched_at))
     }
 
-    /// Removes persisted account-specific list & feed files (`synced_anime.json`,
-    /// `synced_manga.json`, `feed.json`), leaving `prefs.json` and unrelated cache files intact.
+    /// Removes persisted account-specific list, feed, dossier, browse, and poster caches on
+    /// sign-out, leaving `prefs.json` intact.
     pub fn delete_synced_lists(&self) -> io::Result<()> {
         for name in ["synced_anime.json", "synced_manga.json", "feed.json"] {
             let path = self.dirs.cache().join(name);
-            if path.exists() {
-                std::fs::remove_file(path)?;
+            if let Err(e) = std::fs::remove_file(path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e);
+            }
+        }
+        for sub in ["detail", "browse", "character", "staff", "studio", "posters"] {
+            let dir = self.sub_cache_dir(sub);
+            if let Err(e) = std::fs::remove_dir_all(dir)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e);
             }
         }
         Ok(())
@@ -533,7 +693,7 @@ impl LocalStore {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use crate::codec::{unwrap_cache_envelope, wrap_cache_envelope};
+    use crate::codec::{read_cache_envelope, write_cache_envelope};
     use crate::model::{DensityChoice, ScoreFormat, ThemeChoice, TitleLang};
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
@@ -614,6 +774,7 @@ mod tests {
             hashtag: Some("#test".to_owned()),
             main_studio_id: Some(21),
             main_studio_name: Some("MAPPA".to_owned()),
+            mean_score: 87,
             ..Default::default()
         };
         store
@@ -621,7 +782,28 @@ mod tests {
             .expect("save detail");
         let (d_loaded, d_ts) = store.load_media_detail(101).expect("load detail");
         assert_eq!(d_loaded.main_studio_name.as_deref(), Some("MAPPA"));
+        assert_eq!(d_loaded.mean_score, 87);
         assert_eq!(d_ts, 1_700_000_123);
+
+        // Round-trip feed items preserving un-offset `server_id`.
+        let feed_items = vec![crate::model::FeedItem {
+            id: 4_000_077,
+            server_id: Some(77),
+            kind: crate::model::FeedKind::Activity,
+            author: "sabisho".to_owned(),
+            message: "Finished episode 5".to_owned(),
+            time_label: "1m ago".to_owned(),
+            media_id: Some(101),
+            unread: false,
+            like_count: 3,
+            is_liked: true,
+        }];
+        store.save_feed(&feed_items, 1_700_000_456).expect("save feed");
+        let (loaded_feed, f_ts) = store.load_feed().expect("load feed");
+        assert_eq!(f_ts, 1_700_000_456);
+        assert_eq!(loaded_feed.len(), 1);
+        assert_eq!(loaded_feed[0].id, 4_000_077);
+        assert_eq!(loaded_feed[0].server_id, Some(77));
 
         store.clear_cache().expect("clear cache");
         assert!(store.read_cache_json("browse_anime").is_none());
@@ -633,10 +815,15 @@ mod tests {
 
     #[test]
     fn envelope_rejects_version_mismatch_and_swr_quota_gating_works() {
-        let wrapped = wrap_cache_envelope(1_000, r#"{"hello":"world"}"#).expect("wrap");
-        assert!(unwrap_cache_envelope(&wrapped, CACHE_ENVELOPE_VERSION).is_some());
-        assert!(unwrap_cache_envelope(&wrapped, CACHE_ENVELOPE_VERSION + 1).is_none());
-        assert!(unwrap_cache_envelope(r#"{"v":99,"fetched_at":1,"data":{}}"#, CACHE_ENVELOPE_VERSION).is_none());
+        let wrapped = write_cache_envelope(1_000, |w| {
+            w.begin_object()?;
+            w.field_str("hello", "world")?;
+            w.end_object()
+        })
+        .expect("wrap");
+        assert!(read_cache_envelope(&wrapped, CACHE_ENVELOPE_VERSION, |n| n.get("hello").and_then(|v| v.as_str()).map(str::to_owned)).is_some());
+        assert!(read_cache_envelope(&wrapped, CACHE_ENVELOPE_VERSION + 1, |_| Some(())).is_none());
+        assert!(read_cache_envelope(r#"{"v":99,"fetched_at":1,"data":{}}"#, CACHE_ENVELOPE_VERSION, |_| Some(())).is_none());
 
         // Fresh inside TTL when quota is healthy.
         assert_eq!(
@@ -693,6 +880,36 @@ mod tests {
         assert!(!p1.exists());
         assert!(!p2.exists());
         assert!(p3.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cache_rejects_traversal_keys_and_wipes_subdirs_on_sign_out() {
+        let root = unique_temp_dir("security");
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LocalStore::rooted(&root);
+
+        for bad in ["", ".", "..", "../evil", "a/b", "a\\b", "bad\0key"] {
+            assert!(store.write_cache_json(bad, "{}").is_err());
+            assert!(store.read_cache_json(bad).is_none());
+            assert!(store.write_named_image_bytes(bad, b"png").is_err());
+            assert!(store.read_named_image_bytes(bad).is_none());
+        }
+
+        store
+            .save_media_detail(101, &MediaDetailData { media_id: 101, ..Default::default() }, 10)
+            .expect("detail");
+        store
+            .save_browse_page("bk", &[], PageInfo::default(), 10)
+            .expect("browse");
+        store
+            .write_named_image_bytes("101_abcd1234", b"img")
+            .expect("poster");
+        store.delete_synced_lists().expect("wipe");
+        assert!(store.load_media_detail(101).is_none());
+        assert!(store.load_browse_page("bk").is_none());
+        assert!(store.read_named_image_bytes("101_abcd1234").is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

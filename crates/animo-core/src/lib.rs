@@ -27,7 +27,8 @@ pub use api::auth::{
 };
 pub use api::mutations::{MutationResult, RemoteMutation, execute_remote_mutation};
 pub use api::{
-    ANILIST_GRAPHQL_ENDPOINT, AniListClient, ApiError, RateLimitState, fetch_image_bytes,
+    ANILIST_GRAPHQL_ENDPOINT, AniListClient, ApiError, ImageHttpClient, RateLimitState,
+    fetch_image_bytes, is_safe_https_url,
 };
 pub use cache::{
     LocalStore, POSTER_CACHE_MAX_AGE_SECS, POSTER_CACHE_MAX_BYTES, POSTER_CACHE_MAX_FILES,

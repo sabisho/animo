@@ -217,9 +217,25 @@ pub fn extract_token_from_fragment(raw: &str) -> Result<String, String> {
             continue;
         };
         match k {
-            "access_token" => token = Some(v.to_owned()),
-            "token_type" => token_type = Some(v.to_owned()),
-            "error" => error = Some(v.to_owned()),
+            "access_token" => {
+                if token.is_some() {
+                    return Err("Duplicate access_token parameter in AniList response.".to_owned());
+                }
+                token = Some(v.to_owned());
+            }
+            "token_type" => {
+                if token_type.is_some() {
+                    return Err("Duplicate token_type parameter in AniList response.".to_owned());
+                }
+                token_type = Some(v.to_owned());
+            }
+            "error" => {
+                let sanitized: String = crate::helpers::sanitize_display_text(v)
+                    .chars()
+                    .take(64)
+                    .collect();
+                error = Some(sanitized);
+            }
             _ => {}
         }
     }
@@ -287,5 +303,26 @@ mod tests {
             ))
             .is_err()
         );
+        // Reject duplicate access_token / token_type and sanitize oversized/control error text.
+        assert!(
+            SecretToken::parse(&format!(
+                "https://anilist.co/api/v2/oauth/pin#access_token={SAMPLE_TOKEN}&access_token={SAMPLE_TOKEN}"
+            ))
+            .is_err()
+        );
+        assert!(
+            SecretToken::parse(&format!(
+                "https://anilist.co/api/v2/oauth/pin#access_token={SAMPLE_TOKEN}&token_type=Bearer&token_type=Bearer"
+            ))
+            .is_err()
+        );
+        let err_msg = extract_token_from_fragment(&format!(
+            "error=access\u{202E}denied\u{001B}{}",
+            "x".repeat(200)
+        ))
+        .expect_err("should fail on error param");
+        assert!(!err_msg.contains('\u{202E}'));
+        assert!(!err_msg.contains('\u{001B}'));
+        assert!(err_msg.len() <= "AniList authorization failed: ".len() + 64);
     }
 }

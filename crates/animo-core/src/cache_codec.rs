@@ -72,19 +72,6 @@ pub fn parse_browse_page_node(root: Node<'_>) -> (Vec<Media>, PageInfo) {
     (items, info)
 }
 
-pub fn browse_page_to_json(items: &[Media], info: PageInfo) -> Result<String, JsonError> {
-    let mut out = String::with_capacity(items.len() * 256 + 64);
-    let mut w = JsonWriter::compact(&mut out);
-    write_browse_page(&mut w, items, info)?;
-    w.finish()?;
-    Ok(out)
-}
-
-pub fn browse_page_from_json(raw: &str) -> Result<(Vec<Media>, PageInfo), JsonError> {
-    let doc = rune_json::parse(raw)?;
-    Ok(parse_browse_page_node(doc.root()))
-}
-
 pub fn write_media_detail(w: &mut JsonWriter<'_, String>, d: &MediaDetailData) -> Result<(), JsonError> {
     w.begin_object()?;
     w.field_i64("media_id", d.media_id as i64)?;
@@ -206,15 +193,8 @@ pub fn write_media_detail(w: &mut JsonWriter<'_, String>, d: &MediaDetailData) -
     }
     w.end_array()?;
 
+    w.field_i64("mean_score", d.mean_score as i64)?;
     w.end_object()
-}
-
-pub fn media_detail_to_json(d: &MediaDetailData) -> Result<String, JsonError> {
-    let mut out = String::with_capacity(1024);
-    let mut w = JsonWriter::compact(&mut out);
-    write_media_detail(&mut w, d)?;
-    w.finish()?;
-    Ok(out)
 }
 
 pub fn parse_media_detail_node(r: Node<'_>) -> MediaDetailData {
@@ -228,6 +208,7 @@ pub fn parse_media_detail_node(r: Node<'_>) -> MediaDetailData {
             .get("main_studio_name")
             .and_then(|v| v.as_str())
             .map(str::to_owned),
+        mean_score: r.get("mean_score").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
         ..Default::default()
     };
     if let Some(arr) = r.get("synonyms").and_then(|n| n.iter_array()) {
@@ -333,11 +314,6 @@ pub fn parse_media_detail_node(r: Node<'_>) -> MediaDetailData {
     d
 }
 
-pub fn media_detail_from_json(raw: &str) -> Result<MediaDetailData, JsonError> {
-    let doc = rune_json::parse(raw)?;
-    Ok(parse_media_detail_node(doc.root()))
-}
-
 pub fn write_character_detail(
     w: &mut JsonWriter<'_, String>,
     c: &CharacterDetailData,
@@ -372,14 +348,6 @@ pub fn write_character_detail(
     w.end_object()
 }
 
-pub fn character_detail_to_json(c: &CharacterDetailData) -> Result<String, JsonError> {
-    let mut out = String::with_capacity(512);
-    let mut w = JsonWriter::compact(&mut out);
-    write_character_detail(&mut w, c)?;
-    w.finish()?;
-    Ok(out)
-}
-
 pub fn parse_character_detail_node(r: Node<'_>) -> CharacterDetailData {
     let mut c = CharacterDetailData {
         id: r.get("id").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
@@ -410,11 +378,6 @@ pub fn parse_character_detail_node(r: Node<'_>) -> CharacterDetailData {
         }
     }
     c
-}
-
-pub fn character_detail_from_json(raw: &str) -> Result<CharacterDetailData, JsonError> {
-    let doc = rune_json::parse(raw)?;
-    Ok(parse_character_detail_node(doc.root()))
 }
 
 pub fn write_staff_detail(
@@ -472,14 +435,6 @@ pub fn write_staff_detail(
     w.end_object()
 }
 
-pub fn staff_detail_to_json(s: &StaffDetailData) -> Result<String, JsonError> {
-    let mut out = String::with_capacity(512);
-    let mut w = JsonWriter::compact(&mut out);
-    write_staff_detail(&mut w, s)?;
-    w.finish()?;
-    Ok(out)
-}
-
 pub fn parse_staff_detail_node(r: Node<'_>) -> StaffDetailData {
     let mut s = StaffDetailData {
         id: r.get("id").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
@@ -531,11 +486,6 @@ pub fn parse_staff_detail_node(r: Node<'_>) -> StaffDetailData {
     s
 }
 
-pub fn staff_detail_from_json(raw: &str) -> Result<StaffDetailData, JsonError> {
-    let doc = rune_json::parse(raw)?;
-    Ok(parse_staff_detail_node(doc.root()))
-}
-
 pub fn write_studio_detail(
     w: &mut JsonWriter<'_, String>,
     st: &StudioDetailData,
@@ -556,14 +506,6 @@ pub fn write_studio_detail(
     }
     w.end_array()?;
     w.end_object()
-}
-
-pub fn studio_detail_to_json(st: &StudioDetailData) -> Result<String, JsonError> {
-    let mut out = String::with_capacity(st.media.len() * 256 + 128);
-    let mut w = JsonWriter::compact(&mut out);
-    write_studio_detail(&mut w, st)?;
-    w.finish()?;
-    Ok(out)
 }
 
 pub fn parse_studio_detail_node(r: Node<'_>) -> StudioDetailData {
@@ -587,16 +529,14 @@ pub fn parse_studio_detail_node(r: Node<'_>) -> StudioDetailData {
     st
 }
 
-pub fn studio_detail_from_json(raw: &str) -> Result<StudioDetailData, JsonError> {
-    let doc = rune_json::parse(raw)?;
-    Ok(parse_studio_detail_node(doc.root()))
-}
-
 pub fn write_feed(w: &mut JsonWriter<'_, String>, items: &[FeedItem]) -> Result<(), JsonError> {
     w.begin_array()?;
     for it in items {
         w.begin_object()?;
         w.field_i64("id", it.id as i64)?;
+        if let Some(sid) = it.server_id {
+            w.field_i64("server_id", sid as i64)?;
+        }
         let kind_s = match it.kind {
             FeedKind::Airing => "AIRING",
             FeedKind::Activity => "ACTIVITY",
@@ -615,14 +555,6 @@ pub fn write_feed(w: &mut JsonWriter<'_, String>, items: &[FeedItem]) -> Result<
     w.end_array()
 }
 
-pub fn feed_to_json(items: &[FeedItem]) -> Result<String, JsonError> {
-    let mut out = String::with_capacity(items.len() * 128 + 16);
-    let mut w = JsonWriter::compact(&mut out);
-    write_feed(&mut w, items)?;
-    w.finish()?;
-    Ok(out)
-}
-
 pub fn parse_feed_node(root: Node<'_>) -> Vec<FeedItem> {
     let mut items = Vec::new();
     if let Some(arr) = root.iter_array() {
@@ -637,6 +569,11 @@ pub fn parse_feed_node(root: Node<'_>) -> Vec<FeedItem> {
             };
             items.push(FeedItem {
                 id,
+                server_id: n
+                    .get("server_id")
+                    .and_then(|v| v.as_i64())
+                    .filter(|&v| v > 0)
+                    .map(|v| v as u64),
                 kind,
                 author: n.get("author").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
                 message: n.get("message").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
@@ -649,9 +586,4 @@ pub fn parse_feed_node(root: Node<'_>) -> Vec<FeedItem> {
         }
     }
     items
-}
-
-pub fn feed_from_json(raw: &str) -> Result<Vec<FeedItem>, JsonError> {
-    let doc = rune_json::parse(raw)?;
-    Ok(parse_feed_node(doc.root()))
 }

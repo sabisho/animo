@@ -681,6 +681,9 @@ pub enum FeedKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeedItem {
     pub id: u64,
+    /// Un-offset AniList server activity ID (present for live `ListActivity`/`TextActivity` items
+    /// and posted activities once acknowledged; `None` for notifications or synthetic fixtures).
+    pub server_id: Option<u64>,
     pub kind: FeedKind,
     pub author: String,
     pub message: String,

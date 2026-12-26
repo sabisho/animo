@@ -12,50 +12,6 @@ query ViewerProfile {
 }
 "#;
 
-/// Shared media card fragment reused across `My List`, `Browse`, `Schedule`, and `Studio`.
-pub const MEDIA_CARD_FIELDS: &str = r#"
-fragment MediaCardFields on Media {
-  id
-  type
-  format
-  status
-  isLicensed
-  title { romaji english native }
-  episodes
-  chapters
-  volumes
-  duration
-  season
-  seasonYear
-  countryOfOrigin
-  source
-  meanScore
-  averageScore
-  popularity
-  favourites
-  trending
-  genres
-  description(asHtml: false)
-  isFavourite
-  coverImage { large extraLarge }
-  studios(isMain: true) { nodes { id name } }
-  nextAiringEpisode { episode timeUntilAiring airingAt }
-  mediaListEntry {
-    id
-    status
-    progress
-    progressVolumes
-    score(format: POINT_100)
-    repeat
-    private
-    notes
-    startedAt { year month day }
-    completedAt { year month day }
-    updatedAt
-  }
-}
-"#;
-
 /// Public `Browse` / seasonal catalog query (strictly paged with `perPage` & `pageInfo`).
 pub const BROWSE_MEDIA_QUERY: &str = r#"
 query BrowseMedia(

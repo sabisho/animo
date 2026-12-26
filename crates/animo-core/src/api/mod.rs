@@ -1,8 +1,7 @@
 //! AniList GraphQL v2 client built strictly on first-party `rune-http` + `rune-json`.
 //!
 //! Zero `reqwest`, zero `tokio`, zero `serde`. TLS is plugged in through `rune_http::TlsConnector`
-//! (see `docs/RUNE_NATIVE_APIS.md` — `rune-update` contains Rune's OS-native `NativeTlsConnector`
-//! pattern using Schannel / `Security.framework` / runtime-loaded OpenSSL).
+//! implemented by the sibling `animo-tls` crate (OpenSSL `dlopen` on Unix).
 
 pub mod auth;
 pub mod mutations;
@@ -102,11 +101,76 @@ pub struct AniListClient {
     rate_limit: RateLimitState,
 }
 
+/// Validates that `url` is strictly `https://` with a non-empty host, no userinfo (`@` in
+/// authority), and no ASCII control chars or whitespace.
+pub fn is_safe_https_url(url: &str) -> bool {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    // Reject empty host before port like `https://:443/`
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty() {
+            return false;
+        }
+        if !tail.is_empty() {
+            let Some(port) = tail.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        ipv6
+    } else if let Some((h, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    !host.is_empty()
+}
+
 fn is_allowed_endpoint(url: &str) -> bool {
-    url.starts_with("https://")
-        || url.starts_with("http://127.0.0.1:")
-        || url.starts_with("http://localhost:")
-        || url.starts_with("http://[::1]:")
+    if is_safe_https_url(url) {
+        return true;
+    }
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    for prefix in ["127.0.0.1:", "localhost:", "[::1]:"] {
+        if let Some(port) = authority.strip_prefix(prefix) {
+            return !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+        }
+    }
+    false
+}
+
+/// Checks whether `bytes` start with a valid raster image signature (PNG, JPEG, WEBP, or GIF).
+pub fn has_valid_image_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"\xFF\xD8\xFF")
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
 }
 
 impl AniListClient {
@@ -359,36 +423,60 @@ impl AniListClient {
     }
 }
 
+/// Reusable keep-alive HTTP client for off-UI image fetching (one per worker thread).
+pub struct ImageHttpClient {
+    http: Client,
+}
+
+impl ImageHttpClient {
+    pub fn new(tls: Arc<dyn TlsConnector>) -> Self {
+        let cfg = ClientConfig::new()
+            .connect_timeout(Some(Duration::from_secs(10)))
+            .header_timeout(Some(Duration::from_secs(15)))
+            .timeout(Some(Duration::from_secs(20)))
+            .user_agent("Animo/0.1 (Rune-Native)");
+        Self {
+            http: Client::with_config(cfg).with_tls(tls),
+        }
+    }
+
+    pub fn fetch(&self, url: &str) -> Result<Vec<u8>, ApiError> {
+        if !is_safe_https_url(url) {
+            return Err(ApiError::InsecureEndpoint);
+        }
+        let req = Request::get(url).header("Accept", "image/webp,image/png,image/jpeg,image/*");
+        let resp = self
+            .http
+            .send(&req)
+            .map_err(|e| ApiError::Transport(e.to_string()))?;
+        let status = resp.status();
+        if !(200..300).contains(&status) {
+            return Err(ApiError::HttpStatus {
+                status,
+                body_preview: "image fetch failed".to_owned(),
+            });
+        }
+        let bytes = resp
+            .read_to_end_limited(MAX_IMAGE_BYTES)
+            .map_err(|e| ApiError::Transport(e.to_string()))?;
+        if bytes.is_empty() {
+            return Err(ApiError::Transport("empty image response".to_owned()));
+        }
+        if !has_valid_image_magic(&bytes) {
+            return Err(ApiError::Transport(
+                "response did not contain a valid image header".to_owned(),
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
 /// Downloads raster image bytes from an HTTPS URL using `rune_http::Client` + OS-native TLS.
 pub fn fetch_image_bytes(
     url: &str,
     tls: Arc<dyn TlsConnector>,
 ) -> Result<Vec<u8>, ApiError> {
-    if !url.starts_with("https://") {
-        return Err(ApiError::InsecureEndpoint);
-    }
-    let cfg = ClientConfig::new()
-        .connect_timeout(Some(Duration::from_secs(10)))
-        .header_timeout(Some(Duration::from_secs(15)))
-        .timeout(Some(Duration::from_secs(20)))
-        .user_agent("Animo/0.1 (Rune-Native)");
-    let http = Client::with_config(cfg).with_tls(tls);
-    let req = Request::get(url).header("Accept", "image/webp,image/png,image/jpeg,image/*");
-    let resp = http.send(&req).map_err(|e| ApiError::Transport(e.to_string()))?;
-    let status = resp.status();
-    if !(200..300).contains(&status) {
-        return Err(ApiError::HttpStatus {
-            status,
-            body_preview: "image fetch failed".to_owned(),
-        });
-    }
-    let bytes = resp
-        .read_to_end_limited(MAX_IMAGE_BYTES)
-        .map_err(|e| ApiError::Transport(e.to_string()))?;
-    if bytes.is_empty() {
-        return Err(ApiError::Transport("empty image response".to_owned()));
-    }
-    Ok(bytes)
+    ImageHttpClient::new(tls).fetch(url)
 }
 
 /// Encodes GraphQL variables for [`queries::BROWSE_MEDIA_QUERY`] using `rune_json::JsonWriter`.
@@ -524,37 +612,15 @@ fn encode_graphql_body_raw_vars(
         .map_err(|e| ApiError::Json(e.to_string()))?;
     w.finish().map_err(|e| ApiError::Json(e.to_string()))?;
     if let Some(vars_raw) = variables_json {
+        if !out.ends_with('}') {
+            return Err(ApiError::Json("unexpected GraphQL JSON envelope".to_owned()));
+        }
         // Replace trailing '}' with ',"variables":<vars_raw>}'.
         out.pop();
         out.push_str(r#","variables":"#);
         out.push_str(vars_raw);
         out.push('}');
     }
-    Ok(out)
-}
-
-/// Encodes `{ "query": ..., "variables": ... }` using `rune_json::JsonWriter`.
-pub fn encode_graphql_body(
-    query: &str,
-    variables_json: Option<&str>,
-) -> Result<String, ApiError> {
-    let mut out = String::new();
-    let mut w = JsonWriter::compact(&mut out);
-    w.begin_object()
-        .map_err(|e| ApiError::Json(e.to_string()))?;
-    w.field_str("query", query)
-        .map_err(|e| ApiError::Json(e.to_string()))?;
-    if let Some(vars_raw) = variables_json {
-        let vars_doc =
-            rune_json::parse(vars_raw).map_err(|e| ApiError::Json(e.to_string()))?;
-        w.key("variables")
-            .map_err(|e| ApiError::Json(e.to_string()))?;
-        w.node(vars_doc.root())
-            .map_err(|e| ApiError::Json(e.to_string()))?;
-    }
-    w.end_object()
-        .map_err(|e| ApiError::Json(e.to_string()))?;
-    w.finish().map_err(|e| ApiError::Json(e.to_string()))?;
     Ok(out)
 }
 
@@ -585,7 +651,7 @@ mod tests {
 
     #[test]
     fn encodes_graphql_body_with_native_rune_json() {
-        let encoded = encode_graphql_body("query { Viewer { id } }", Some(r#"{"page":1}"#))
+        let encoded = encode_graphql_body_raw_vars("query { Viewer { id } }", Some(r#"{"page":1}"#))
             .expect("encode graphql");
         let doc = rune_json::parse(&encoded).expect("valid json");
         let root = doc.root();
@@ -657,5 +723,32 @@ mod tests {
             Err(ApiError::RateLimited { retry_after_secs: 42 })
         );
         assert_eq!(c429.rate_limit().remaining, 0);
+    }
+
+    #[test]
+    fn url_validation_rejects_userinfo_controls_and_invalid_schemes() {
+        assert!(is_safe_https_url("https://graphql.anilist.co"));
+        assert!(is_safe_https_url("https://s4.anilist.co/file/cover.jpg"));
+        assert!(is_safe_https_url("https://[::1]:8443/api"));
+        assert!(!is_safe_https_url("https://user@graphql.anilist.co/"));
+        assert!(!is_safe_https_url("https://evil.com:443@graphql.anilist.co/"));
+        assert!(!is_safe_https_url("https://graphql.anilist.co/\r\nX-Injected: 1"));
+        assert!(!is_safe_https_url("http://graphql.anilist.co"));
+        assert!(!is_safe_https_url("https://:443/"));
+        assert!(!is_safe_https_url("javascript:alert(1)"));
+
+        assert!(is_allowed_endpoint("http://127.0.0.1:8080/graphql"));
+        assert!(is_allowed_endpoint("http://localhost:3000/graphql"));
+        assert!(is_allowed_endpoint("http://[::1]:9000/graphql"));
+        assert!(!is_allowed_endpoint("http://127.0.0.1@evil.com:80/graphql"));
+        assert!(!is_allowed_endpoint("http://127.0.0.1:abc/graphql"));
+        assert!(!is_allowed_endpoint("http://127.0.0.1/graphql"));
+
+        assert!(has_valid_image_magic(b"\x89PNG\r\n\x1a\nxxxx"));
+        assert!(has_valid_image_magic(b"\xFF\xD8\xFF\xE0xxxx"));
+        assert!(has_valid_image_magic(b"RIFF\x00\x00\x00\x00WEBP"));
+        assert!(has_valid_image_magic(b"GIF89a"));
+        assert!(!has_valid_image_magic(b"<html>not an image</html>"));
+        assert!(!has_valid_image_magic(b""));
     }
 }
