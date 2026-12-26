@@ -11,6 +11,7 @@
 pub mod actions;
 pub mod api;
 pub mod cache;
+pub mod cache_codec;
 pub mod codec;
 pub mod fixtures;
 pub mod helpers;
@@ -28,7 +29,12 @@ pub use api::mutations::{MutationResult, RemoteMutation, execute_remote_mutation
 pub use api::{
     ANILIST_GRAPHQL_ENDPOINT, AniListClient, ApiError, RateLimitState, fetch_image_bytes,
 };
-pub use cache::LocalStore;
+pub use cache::{
+    LocalStore, POSTER_CACHE_MAX_AGE_SECS, POSTER_CACHE_MAX_BYTES, POSTER_CACHE_MAX_FILES,
+    RefreshDecision, TTL_BROWSE_SECS, TTL_DETAIL_FINISHED_SECS, TTL_DETAIL_RELEASING_SECS,
+    TTL_ENTITY_SECS, TTL_FEED_SECS, TTL_MY_LIST_SECS, detail_ttl_secs, entity_cache_key,
+    evaluate_swr_refresh, poster_cache_key, short_url_hash, unix_now_secs,
+};
 pub use model::{
     BROWSE_PER_PAGE, BrowseFilters, BrowseListMode, BrowseSort, CastPairing, Character,
     CharacterAppearanceItem, CharacterDetailData, CustomList, DensityChoice, DetailCastItem,

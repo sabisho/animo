@@ -8,6 +8,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -18,8 +19,11 @@ use animo_core::{
     AniListClient, ApiError, AppAction, AppEffect, AppState, BrowseFilters, CREDENTIAL_ACCOUNT,
     CREDENTIAL_SERVICE, CharacterDetailData, DEFAULT_CLIENT_ID, FeedItem, FocusSlot, LocalStore,
     Media, MediaDetailData, MediaType, MutationResult, Overlay, PageInfo, RateLimitState,
-    RemoteMutation, Route, SecretToken, Settings, StaffDetailData, StudioDetailData,
-    build_implicit_authorize_url, dispatch, execute_remote_mutation, fetch_image_bytes,
+    RefreshDecision, RemoteMutation, Route, SecretToken, Settings, StaffDetailData,
+    StudioDetailData, TTL_BROWSE_SECS, TTL_ENTITY_SECS, TTL_FEED_SECS,
+    build_implicit_authorize_url, detail_ttl_secs, dispatch, entity_cache_key,
+    evaluate_swr_refresh, execute_remote_mutation, fetch_image_bytes, poster_cache_key,
+    unix_now_secs,
 };
 use animo_tls::NativeTlsConnector;
 use neo_brutalism_rune::{
@@ -98,6 +102,260 @@ impl BgQueue {
     }
 }
 
+/// Maximum decoded poster covers kept resident in RAM (LRU eviction).
+pub const COVER_IMAGE_LRU_CAP: usize = 100;
+
+/// Maximum decoded character/staff portraits kept resident in RAM (LRU eviction).
+pub const ENTITY_IMAGE_LRU_CAP: usize = 40;
+
+/// Quiet window before coalesced dirty list/settings writes flush to disk.
+pub const DISK_FLUSH_DEBOUNCE_SECS: f64 = 2.0;
+
+/// Bounded LRU cache for decoded GPU images (no interior mutability; promote via [`touch`]).
+pub struct LruCache<K, V> {
+    cap: usize,
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+}
+
+impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.map.contains_key(key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn touch(&mut self, key: &K) {
+        if self.map.contains_key(key) {
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.clone());
+        }
+    }
+
+    /// Inserts `(key, value)`, promoting it to MRU and returning the evicted LRU key if over cap.
+    pub fn insert(&mut self, key: K, value: V) -> Option<K> {
+        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            self.order.remove(pos);
+        }
+        self.map.insert(key.clone(), value);
+        self.order.push_back(key);
+        if self.order.len() > self.cap
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+            return Some(oldest);
+        }
+        None
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+/// Persistent `rune::task::serve` worker count for off-UI image decoding/fetching.
+pub const IMAGE_WORKER_LANES: usize = 3;
+
+enum ImageJob {
+    Avatar {
+        viewer_id: i32,
+        url: String,
+        offline: bool,
+        epoch: u64,
+        epoch_ref: Arc<AtomicU64>,
+        sender: BgQueue,
+    },
+    Entity {
+        key: String,
+        url: String,
+        offline: bool,
+        epoch: u64,
+        epoch_ref: Arc<AtomicU64>,
+        sender: BgQueue,
+    },
+    Cover {
+        media_id: i32,
+        url: String,
+        offline: bool,
+        epoch: u64,
+        epoch_ref: Arc<AtomicU64>,
+        sender: BgQueue,
+    },
+}
+
+/// Bounded round-robin pool of persistent `rune::task::serve` workers preventing thread churn
+/// when scrolling rapidly through large poster grids.
+#[derive(Default)]
+pub struct ImageWorkerPool {
+    lanes: Vec<Sender<ImageJob>>,
+    next_lane: usize,
+}
+
+impl ImageWorkerPool {
+    fn ensure_started(&mut self) {
+        if !self.lanes.is_empty() {
+            return;
+        }
+        for idx in 0..IMAGE_WORKER_LANES {
+            let (tx, rx) = mpsc::channel::<ImageJob>();
+            let name = match idx {
+                0 => "animo-img-0",
+                1 => "animo-img-1",
+                _ => "animo-img-2",
+            };
+            let started = rune::task::serve(name, rx, |job| {
+                let store = LocalStore::open_default();
+                match job {
+                    ImageJob::Avatar {
+                        viewer_id,
+                        url,
+                        offline,
+                        epoch,
+                        epoch_ref,
+                        sender,
+                    } => {
+                        let disk_key = entity_cache_key("avatar", viewer_id, &url);
+                        if let Some(cached) =
+                            store.as_ref().and_then(|st| st.read_named_image_bytes(&disk_key))
+                        {
+                            sender.send(BgEvent::AvatarBytesReady { bytes: cached });
+                            return ControlFlow::Continue(());
+                        }
+                        if offline {
+                            sender.send(BgEvent::AvatarFailed);
+                            return ControlFlow::Continue(());
+                        }
+                        match fetch_image_bytes(&url, Arc::new(NativeTlsConnector)) {
+                            Ok(bytes) => {
+                                if epoch_ref.load(Ordering::Relaxed) == epoch
+                                    && let Some(st) = store.as_ref()
+                                {
+                                    let _ = st.write_named_image_bytes(&disk_key, &bytes);
+                                }
+                                sender.send(BgEvent::AvatarBytesReady { bytes });
+                            }
+                            Err(_) => sender.send(BgEvent::AvatarFailed),
+                        }
+                    }
+                    ImageJob::Entity {
+                        key,
+                        url,
+                        offline,
+                        epoch,
+                        epoch_ref,
+                        sender,
+                    } => {
+                        let disk_key = format!("{key}_{}", animo_core::short_url_hash(&url));
+                        if let Some(cached) =
+                            store.as_ref().and_then(|st| st.read_named_image_bytes(&disk_key))
+                        {
+                            sender.send(BgEvent::EntityImageBytesReady {
+                                key,
+                                epoch,
+                                bytes: cached,
+                            });
+                            return ControlFlow::Continue(());
+                        }
+                        if offline {
+                            sender.send(BgEvent::EntityImageFailed { key, epoch });
+                            return ControlFlow::Continue(());
+                        }
+                        match fetch_image_bytes(&url, Arc::new(NativeTlsConnector)) {
+                            Ok(bytes) => {
+                                if epoch_ref.load(Ordering::Relaxed) == epoch
+                                    && let Some(st) = store.as_ref()
+                                {
+                                    let _ = st.write_named_image_bytes(&disk_key, &bytes);
+                                }
+                                sender.send(BgEvent::EntityImageBytesReady {
+                                    key,
+                                    epoch,
+                                    bytes,
+                                });
+                            }
+                            Err(_) => sender.send(BgEvent::EntityImageFailed { key, epoch }),
+                        }
+                    }
+                    ImageJob::Cover {
+                        media_id,
+                        url,
+                        offline,
+                        epoch,
+                        epoch_ref,
+                        sender,
+                    } => {
+                        let disk_key = poster_cache_key(media_id, &url);
+                        if let Some(cached) =
+                            store.as_ref().and_then(|st| st.read_named_image_bytes(&disk_key))
+                        {
+                            sender.send(BgEvent::CoverBytesReady {
+                                media_id,
+                                epoch,
+                                bytes: cached,
+                            });
+                            return ControlFlow::Continue(());
+                        }
+                        if offline {
+                            sender.send(BgEvent::CoverFailed { media_id, epoch });
+                            return ControlFlow::Continue(());
+                        }
+                        match fetch_image_bytes(&url, Arc::new(NativeTlsConnector)) {
+                            Ok(bytes) => {
+                                if epoch_ref.load(Ordering::Relaxed) == epoch
+                                    && let Some(st) = store.as_ref()
+                                {
+                                    let _ = st.write_named_image_bytes(&disk_key, &bytes);
+                                }
+                                sender.send(BgEvent::CoverBytesReady {
+                                    media_id,
+                                    epoch,
+                                    bytes,
+                                });
+                            }
+                            Err(_) => sender.send(BgEvent::CoverFailed { media_id, epoch }),
+                        }
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+            if started.is_ok() {
+                self.lanes.push(tx);
+            }
+        }
+    }
+
+    fn enqueue(&mut self, job: ImageJob) {
+        self.ensure_started();
+        if self.lanes.is_empty() {
+            return;
+        }
+        let idx = self.next_lane % self.lanes.len();
+        self.next_lane = self.next_lane.wrapping_add(1);
+        let _ = self.lanes[idx].send(job);
+    }
+}
+
 /// Serialized off-UI disk write jobs executed strictly in order via `rune::task::serve`.
 enum DiskIoJob {
     SaveSettings(Settings),
@@ -106,16 +364,26 @@ enum DiskIoJob {
         items: Vec<Media>,
         custom_list_names: Vec<String>,
     },
+    DeleteSyncedLists,
     ClearCache,
 }
 
-/// Lazy handle to the single `rune::task::serve` disk-persistence worker thread.
+/// Lazy handle to the single `rune::task::serve` disk-persistence worker thread with
+/// dirty-flag write coalescing (`DISK_FLUSH_DEBOUNCE_SECS` quiet window + immediate `Drop` flush).
 #[derive(Default)]
 pub struct DiskIoQueue {
+    #[cfg_attr(test, allow(dead_code))]
     tx: Option<Sender<DiskIoJob>>,
+    pub dirty_settings: Option<Settings>,
+    pub dirty_anime: Option<(Vec<Media>, Vec<String>)>,
+    pub dirty_manga: Option<(Vec<Media>, Vec<String>)>,
+    dirty_deadline_secs: Option<f64>,
+    #[cfg(test)]
+    pub flushed_jobs_count: usize,
 }
 
 impl DiskIoQueue {
+    #[cfg_attr(test, allow(dead_code))]
     fn ensure_started(&mut self) -> Option<&Sender<DiskIoJob>> {
         if self.tx.is_none() {
             let (tx, rx) = mpsc::channel::<DiskIoJob>();
@@ -134,6 +402,9 @@ impl DiskIoQueue {
                     } => {
                         let _ = store.save_synced_list(media_type, &items, &custom_list_names);
                     }
+                    DiskIoJob::DeleteSyncedLists => {
+                        let _ = store.delete_synced_lists();
+                    }
                     DiskIoJob::ClearCache => {
                         let _ = store.clear_cache();
                     }
@@ -148,9 +419,105 @@ impl DiskIoQueue {
     }
 
     fn enqueue(&mut self, job: DiskIoJob) {
+        #[cfg(test)]
+        {
+            let _ = &job;
+            self.flushed_jobs_count += 1;
+        }
+        #[cfg(not(test))]
         if let Some(tx) = self.ensure_started() {
             let _ = tx.send(job);
         }
+    }
+
+    pub fn has_dirty(&self) -> bool {
+        self.dirty_settings.is_some() || self.dirty_anime.is_some() || self.dirty_manga.is_some()
+    }
+
+    pub fn remaining_debounce(&self, now_secs: f64) -> Option<Duration> {
+        let deadline = self.dirty_deadline_secs?;
+        if !self.has_dirty() {
+            return None;
+        }
+        let rem = (deadline - now_secs).max(0.0);
+        Some(Duration::from_secs_f64(rem))
+    }
+
+    pub fn mark_settings_dirty(&mut self, settings: Settings, now_secs: f64) {
+        self.dirty_settings = Some(settings);
+        self.dirty_deadline_secs = Some(now_secs + DISK_FLUSH_DEBOUNCE_SECS);
+    }
+
+    pub fn mark_list_dirty(
+        &mut self,
+        media_type: MediaType,
+        items: Vec<Media>,
+        custom_list_names: Vec<String>,
+        now_secs: f64,
+    ) {
+        match media_type {
+            MediaType::Anime => self.dirty_anime = Some((items, custom_list_names)),
+            MediaType::Manga => self.dirty_manga = Some((items, custom_list_names)),
+        }
+        self.dirty_deadline_secs = Some(now_secs + DISK_FLUSH_DEBOUNCE_SECS);
+    }
+
+    pub fn drop_pending_lists(&mut self) {
+        self.dirty_anime = None;
+        self.dirty_manga = None;
+        if self.dirty_settings.is_none() {
+            self.dirty_deadline_secs = None;
+        }
+    }
+
+    /// Flushes dirty entries if `now_secs >= dirty_deadline_secs`. Returns `true` if flushed.
+    pub fn flush_if_due(&mut self, now_secs: f64) -> bool {
+        if let Some(deadline) = self.dirty_deadline_secs
+            && self.has_dirty()
+            && now_secs >= deadline
+        {
+            self.flush_now();
+            return true;
+        }
+        false
+    }
+
+    /// Immediately flushes all dirty settings and list snapshots in order.
+    pub fn flush_now(&mut self) {
+        self.dirty_deadline_secs = None;
+        if let Some(settings) = self.dirty_settings.take() {
+            self.enqueue(DiskIoJob::SaveSettings(settings));
+        }
+        if let Some((items, custom_list_names)) = self.dirty_anime.take() {
+            self.enqueue(DiskIoJob::SaveSyncedList {
+                media_type: MediaType::Anime,
+                items,
+                custom_list_names,
+            });
+        }
+        if let Some((items, custom_list_names)) = self.dirty_manga.take() {
+            self.enqueue(DiskIoJob::SaveSyncedList {
+                media_type: MediaType::Manga,
+                items,
+                custom_list_names,
+            });
+        }
+    }
+
+    pub fn delete_synced_lists(&mut self) {
+        self.drop_pending_lists();
+        self.enqueue(DiskIoJob::DeleteSyncedLists);
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.drop_pending_lists();
+        self.enqueue(DiskIoJob::ClearCache);
+    }
+}
+
+impl Drop for DiskIoQueue {
+    fn drop(&mut self) {
+        self.flush_now();
     }
 }
 
@@ -198,6 +565,11 @@ pub enum BgEvent {
     CoverFailed {
         media_id: i32,
         epoch: u64,
+    },
+    BrowseCached {
+        cache_key: String,
+        items: Vec<Media>,
+        page_info: PageInfo,
     },
     MediaDetailLoaded {
         media_id: i32,
@@ -307,15 +679,16 @@ pub struct UiState {
     pub viewer_avatar_pending: bool,
     pub viewer_avatar_attempted: bool,
     pub image_cache: ImageCache,
-    pub cover_images: HashMap<i32, Image>,
+    pub cover_images: LruCache<i32, Image>,
     pub cover_pending: HashSet<i32>,
     pub cover_attempted: HashSet<i32>,
-    pub entity_images: HashMap<String, Image>,
+    pub entity_images: LruCache<String, Image>,
     pub entity_pending: HashSet<String>,
     pub entity_attempted: HashSet<String>,
     pub cache_epoch: Arc<AtomicU64>,
     pub bg: BgQueue,
     pub disk_io: DiskIoQueue,
+    pub img_pool: ImageWorkerPool,
     pub browse_latest: Latest<BrowseFetchOutcome>,
 }
 
@@ -360,15 +733,16 @@ impl Default for UiState {
             viewer_avatar_pending: false,
             viewer_avatar_attempted: false,
             image_cache: ImageCache::new(waker.clone()),
-            cover_images: HashMap::new(),
+            cover_images: LruCache::new(COVER_IMAGE_LRU_CAP),
             cover_pending: HashSet::new(),
             cover_attempted: HashSet::new(),
-            entity_images: HashMap::new(),
+            entity_images: LruCache::new(ENTITY_IMAGE_LRU_CAP),
             entity_pending: HashSet::new(),
             entity_attempted: HashSet::new(),
             cache_epoch: Arc::new(AtomicU64::new(0)),
             bg: BgQueue::new(waker.clone()),
             disk_io: DiskIoQueue::default(),
+            img_pool: ImageWorkerPool::default(),
             browse_latest: Latest::new(waker).debounce(BROWSE_DEBOUNCE),
         }
     }
@@ -454,20 +828,26 @@ impl AppHostState {
                 AppEffect::ScrollToY(y) => tx.scroll_to_y(CONTENT_SCROLL_KEY, y),
                 AppEffect::RestoreFocus(slot) => tx.focus(focus_slot_key(slot), true),
                 AppEffect::PersistSettings => {
+                    let now = self.ui.last_poll_secs.unwrap_or(0.0);
                     self.ui
                         .disk_io
-                        .enqueue(DiskIoJob::SaveSettings(self.core.settings.clone()));
+                        .mark_settings_dirty(self.core.settings.clone(), now);
+                    if let Some(delay) = self.ui.disk_io.remaining_debounce(now) {
+                        tx.wake_after(delay);
+                    }
                 }
                 AppEffect::PersistSyncedList {
                     media_type,
                     items,
                     custom_list_names,
                 } => {
-                    self.ui.disk_io.enqueue(DiskIoJob::SaveSyncedList {
-                        media_type,
-                        items,
-                        custom_list_names,
-                    });
+                    let now = self.ui.last_poll_secs.unwrap_or(0.0);
+                    self.ui
+                        .disk_io
+                        .mark_list_dirty(media_type, items, custom_list_names, now);
+                    if let Some(delay) = self.ui.disk_io.remaining_debounce(now) {
+                        tx.wake_after(delay);
+                    }
                 }
                 AppEffect::ClearCache => {
                     self.ui.cache_epoch.fetch_add(1, Ordering::Relaxed);
@@ -480,7 +860,17 @@ impl AppHostState {
                     self.ui.viewer_avatar = None;
                     self.ui.viewer_avatar_pending = false;
                     self.ui.viewer_avatar_attempted = false;
-                    self.ui.disk_io.enqueue(DiskIoJob::ClearCache);
+                    self.ui.disk_io.clear_cache();
+                }
+                AppEffect::DeleteSyncedLists => {
+                    self.ui.cache_epoch.fetch_add(1, Ordering::Relaxed);
+                    self.ui.cover_images.clear();
+                    self.ui.cover_pending.clear();
+                    self.ui.cover_attempted.clear();
+                    self.ui.entity_images.clear();
+                    self.ui.entity_pending.clear();
+                    self.ui.entity_attempted.clear();
+                    self.ui.disk_io.delete_synced_lists();
                 }
                 AppEffect::OpenExternalUrl(url) => {
                     if let Err(err) = tx.open_url_redacted(&url) {
@@ -538,7 +928,9 @@ impl AppHostState {
                 } => {
                     let offline = self.core.settings.offline_read_only;
                     let show_adult = self.core.settings.show_adult_content;
-                    let input: (String, MediaType, BrowseFilters, u32, u32, bool, bool) = (
+                    let quota_rem = self.core.rate_limit.remaining;
+                    let sender = self.ui.bg.clone();
+                    let input: (String, MediaType, BrowseFilters, u32, u32, bool, bool, u32) = (
                         cache_key,
                         media_type,
                         filters,
@@ -546,6 +938,7 @@ impl AppHostState {
                         per_page,
                         show_adult,
                         offline,
+                        quota_rem,
                     );
                     self.ui.browse_latest.request(
                         input,
@@ -557,7 +950,43 @@ impl AppHostState {
                             per_page,
                             show_adult,
                             offline,
+                            quota_rem,
                         )| {
+                            let store = LocalStore::open_default();
+                            let now = unix_now_secs();
+                            if let Some((items, page_info, fetched_at)) =
+                                store.as_ref().and_then(|st| st.load_browse_page(&cache_key))
+                            {
+                                let decision = evaluate_swr_refresh(
+                                    fetched_at,
+                                    now,
+                                    TTL_BROWSE_SECS,
+                                    quota_rem,
+                                );
+                                if offline
+                                    || matches!(
+                                        decision,
+                                        RefreshDecision::Fresh
+                                            | RefreshDecision::ServeStale
+                                            | RefreshDecision::Paused
+                                    )
+                                {
+                                    return BrowseFetchOutcome::Loaded {
+                                        cache_key,
+                                        items,
+                                        page_info,
+                                        rate_limit: RateLimitState {
+                                            remaining: quota_rem,
+                                            ..RateLimitState::default()
+                                        },
+                                    };
+                                }
+                                sender.send(BgEvent::BrowseCached {
+                                    cache_key: cache_key.clone(),
+                                    items,
+                                    page_info,
+                                });
+                            }
                             let creds = rune::credentials::Credentials::system();
                             let opt_token = creds
                                 .read_account(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
@@ -570,12 +999,22 @@ impl AppHostState {
                             match client.fetch_browse_page(
                                 media_type, &filters, page, per_page, show_adult, offline,
                             ) {
-                                Ok((items, page_info, rate_limit)) => BrowseFetchOutcome::Loaded {
-                                    cache_key,
-                                    items,
-                                    page_info,
-                                    rate_limit,
-                                },
+                                Ok((items, page_info, rate_limit)) => {
+                                    if let Some(st) = store.as_ref() {
+                                        let _ = st.save_browse_page(
+                                            &cache_key,
+                                            &items,
+                                            page_info,
+                                            unix_now_secs(),
+                                        );
+                                    }
+                                    BrowseFetchOutcome::Loaded {
+                                        cache_key,
+                                        items,
+                                        page_info,
+                                        rate_limit,
+                                    }
+                                }
                                 Err(err) => BrowseFetchOutcome::Failed(err.to_string()),
                             }
                         },
@@ -583,8 +1022,36 @@ impl AppHostState {
                 }
                 AppEffect::FetchMediaDetail { media_id } => {
                     let offline = self.core.settings.offline_read_only;
+                    let quota_rem = self.core.rate_limit.remaining;
+                    let media_status = self.core.find_media(media_id).map(|m| m.status);
                     let sender = self.ui.bg.clone();
                     let _ = rune::task::spawn("animo-media-detail", move || {
+                        let store = LocalStore::open_default();
+                        let ttl = detail_ttl_secs(media_status);
+                        if let Some((cached, fetched_at)) =
+                            store.as_ref().and_then(|st| st.load_media_detail(media_id))
+                        {
+                            let decision =
+                                evaluate_swr_refresh(fetched_at, unix_now_secs(), ttl, quota_rem);
+                            sender.send(BgEvent::MediaDetailLoaded {
+                                media_id,
+                                data: cached,
+                                rate_limit: RateLimitState {
+                                    remaining: quota_rem,
+                                    ..RateLimitState::default()
+                                },
+                            });
+                            if offline
+                                || matches!(
+                                    decision,
+                                    RefreshDecision::Fresh
+                                        | RefreshDecision::ServeStale
+                                        | RefreshDecision::Paused
+                                )
+                            {
+                                return;
+                            }
+                        }
                         let creds = rune::credentials::Credentials::system();
                         let opt_token = creds
                             .read_account(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
@@ -595,6 +1062,10 @@ impl AppHostState {
                         client.set_bearer_token(opt_token);
                         match client.fetch_media_detail(media_id, offline) {
                             Ok((data, rate_limit)) => {
+                                if let Some(st) = store.as_ref() {
+                                    let _ =
+                                        st.save_media_detail(media_id, &data, unix_now_secs());
+                                }
                                 sender.send(BgEvent::MediaDetailLoaded {
                                     media_id,
                                     data,
@@ -612,8 +1083,38 @@ impl AppHostState {
                 }
                 AppEffect::FetchCharacterDetail { id } => {
                     let offline = self.core.settings.offline_read_only;
+                    let quota_rem = self.core.rate_limit.remaining;
                     let sender = self.ui.bg.clone();
                     let _ = rune::task::spawn("animo-character-detail", move || {
+                        let store = LocalStore::open_default();
+                        if let Some((cached, fetched_at)) =
+                            store.as_ref().and_then(|st| st.load_character_detail(id))
+                        {
+                            let decision = evaluate_swr_refresh(
+                                fetched_at,
+                                unix_now_secs(),
+                                TTL_ENTITY_SECS,
+                                quota_rem,
+                            );
+                            sender.send(BgEvent::CharacterDetailLoaded {
+                                id,
+                                data: cached,
+                                rate_limit: RateLimitState {
+                                    remaining: quota_rem,
+                                    ..RateLimitState::default()
+                                },
+                            });
+                            if offline
+                                || matches!(
+                                    decision,
+                                    RefreshDecision::Fresh
+                                        | RefreshDecision::ServeStale
+                                        | RefreshDecision::Paused
+                                )
+                            {
+                                return;
+                            }
+                        }
                         let creds = rune::credentials::Credentials::system();
                         let opt_token = creds
                             .read_account(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
@@ -624,6 +1125,10 @@ impl AppHostState {
                         client.set_bearer_token(opt_token);
                         match client.fetch_character_detail(id, offline) {
                             Ok((data, rate_limit)) => {
+                                if let Some(st) = store.as_ref() {
+                                    let _ =
+                                        st.save_character_detail(id, &data, unix_now_secs());
+                                }
                                 sender.send(BgEvent::CharacterDetailLoaded {
                                     id,
                                     data,
@@ -641,8 +1146,38 @@ impl AppHostState {
                 }
                 AppEffect::FetchStaffDetail { id } => {
                     let offline = self.core.settings.offline_read_only;
+                    let quota_rem = self.core.rate_limit.remaining;
                     let sender = self.ui.bg.clone();
                     let _ = rune::task::spawn("animo-staff-detail", move || {
+                        let store = LocalStore::open_default();
+                        if let Some((cached, fetched_at)) =
+                            store.as_ref().and_then(|st| st.load_staff_detail(id))
+                        {
+                            let decision = evaluate_swr_refresh(
+                                fetched_at,
+                                unix_now_secs(),
+                                TTL_ENTITY_SECS,
+                                quota_rem,
+                            );
+                            sender.send(BgEvent::StaffDetailLoaded {
+                                id,
+                                data: cached,
+                                rate_limit: RateLimitState {
+                                    remaining: quota_rem,
+                                    ..RateLimitState::default()
+                                },
+                            });
+                            if offline
+                                || matches!(
+                                    decision,
+                                    RefreshDecision::Fresh
+                                        | RefreshDecision::ServeStale
+                                        | RefreshDecision::Paused
+                                )
+                            {
+                                return;
+                            }
+                        }
                         let creds = rune::credentials::Credentials::system();
                         let opt_token = creds
                             .read_account(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
@@ -653,6 +1188,9 @@ impl AppHostState {
                         client.set_bearer_token(opt_token);
                         match client.fetch_staff_detail(id, offline) {
                             Ok((data, rate_limit)) => {
+                                if let Some(st) = store.as_ref() {
+                                    let _ = st.save_staff_detail(id, &data, unix_now_secs());
+                                }
                                 sender.send(BgEvent::StaffDetailLoaded {
                                     id,
                                     data,
@@ -676,8 +1214,39 @@ impl AppHostState {
                     main_only,
                 } => {
                     let offline = self.core.settings.offline_read_only;
+                    let quota_rem = self.core.rate_limit.remaining;
                     let sender = self.ui.bg.clone();
                     let _ = rune::task::spawn("animo-studio-detail", move || {
+                        let store = LocalStore::open_default();
+                        if let Some((cached, fetched_at)) =
+                            store.as_ref().and_then(|st| st.load_studio_detail(&cache_key))
+                        {
+                            let decision = evaluate_swr_refresh(
+                                fetched_at,
+                                unix_now_secs(),
+                                TTL_ENTITY_SECS,
+                                quota_rem,
+                            );
+                            sender.send(BgEvent::StudioDetailLoaded {
+                                cache_key: cache_key.clone(),
+                                id,
+                                data: cached,
+                                rate_limit: RateLimitState {
+                                    remaining: quota_rem,
+                                    ..RateLimitState::default()
+                                },
+                            });
+                            if offline
+                                || matches!(
+                                    decision,
+                                    RefreshDecision::Fresh
+                                        | RefreshDecision::ServeStale
+                                        | RefreshDecision::Paused
+                                )
+                            {
+                                return;
+                            }
+                        }
                         let creds = rune::credentials::Credentials::system();
                         let opt_token = creds
                             .read_account(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
@@ -695,6 +1264,13 @@ impl AppHostState {
                             offline,
                         ) {
                             Ok((data, rate_limit)) => {
+                                if let Some(st) = store.as_ref() {
+                                    let _ = st.save_studio_detail(
+                                        &cache_key,
+                                        &data,
+                                        unix_now_secs(),
+                                    );
+                                }
                                 sender.send(BgEvent::StudioDetailLoaded {
                                     cache_key,
                                     id,
@@ -717,8 +1293,37 @@ impl AppHostState {
                     title_lang,
                 } => {
                     let offline = self.core.settings.offline_read_only;
+                    let quota_rem = self.core.rate_limit.remaining;
                     let sender = self.ui.bg.clone();
                     let _ = rune::task::spawn("animo-fetch-feed", move || {
+                        let store = LocalStore::open_default();
+                        if let Some((cached, fetched_at)) =
+                            store.as_ref().and_then(|st| st.load_feed())
+                        {
+                            let decision = evaluate_swr_refresh(
+                                fetched_at,
+                                unix_now_secs(),
+                                TTL_FEED_SECS,
+                                quota_rem,
+                            );
+                            sender.send(BgEvent::FeedLoaded {
+                                items: cached,
+                                rate_limit: RateLimitState {
+                                    remaining: quota_rem,
+                                    ..RateLimitState::default()
+                                },
+                            });
+                            if offline
+                                || matches!(
+                                    decision,
+                                    RefreshDecision::Fresh
+                                        | RefreshDecision::ServeStale
+                                        | RefreshDecision::Paused
+                                )
+                            {
+                                return;
+                            }
+                        }
                         let creds = rune::credentials::Credentials::system();
                         let opt_token = creds
                             .read_account(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
@@ -735,6 +1340,9 @@ impl AppHostState {
                         client.set_bearer_token(Some(token));
                         match client.fetch_feed(viewer_id, title_lang, offline) {
                             Ok((items, rate_limit)) => {
+                                if let Some(st) = store.as_ref() {
+                                    let _ = st.save_feed(&items, unix_now_secs());
+                                }
                                 sender.send(BgEvent::FeedLoaded { items, rate_limit });
                             }
                             Err(err) => {
@@ -1114,28 +1722,13 @@ fn queue_visible_covers(s: &mut AppHostState) {
         let sender = s.ui.bg.clone();
         let epoch_ref = s.ui.cache_epoch.clone();
         let my_epoch = epoch_ref.load(Ordering::Relaxed);
-        let _ = rune::task::spawn("animo-fetch-avatar", move || {
-            let key = format!("avatar_{viewer_id}");
-            let store = LocalStore::open_default();
-            if let Some(cached) = store.as_ref().and_then(|st| st.read_named_image_bytes(&key)) {
-                sender.send(BgEvent::AvatarBytesReady { bytes: cached });
-                return;
-            }
-            if offline {
-                sender.send(BgEvent::AvatarFailed);
-                return;
-            }
-            match fetch_image_bytes(&url, Arc::new(NativeTlsConnector)) {
-                Ok(bytes) => {
-                    if epoch_ref.load(Ordering::Relaxed) == my_epoch
-                        && let Some(st) = store.as_ref()
-                    {
-                        let _ = st.write_named_image_bytes(&key, &bytes);
-                    }
-                    sender.send(BgEvent::AvatarBytesReady { bytes });
-                }
-                Err(_) => sender.send(BgEvent::AvatarFailed),
-            }
+        s.ui.img_pool.enqueue(ImageJob::Avatar {
+            viewer_id,
+            url,
+            offline,
+            epoch: my_epoch,
+            epoch_ref,
+            sender,
         });
     }
     if s.ui.cover_pending.len() >= 4 {
@@ -1267,10 +1860,11 @@ fn queue_visible_covers(s: &mut AppHostState) {
         _ => Vec::new(),
     };
     for (key, url) in entity_targets {
-        if s.ui.entity_images.contains_key(&key)
-            || s.ui.entity_pending.contains(&key)
-            || s.ui.entity_attempted.contains(&key)
-        {
+        if s.ui.entity_images.contains_key(&key) {
+            s.ui.entity_images.touch(&key);
+            continue;
+        }
+        if s.ui.entity_pending.contains(&key) || s.ui.entity_attempted.contains(&key) {
             continue;
         }
         s.ui.entity_pending.insert(key.clone());
@@ -1278,49 +1872,22 @@ fn queue_visible_covers(s: &mut AppHostState) {
         let sender = s.ui.bg.clone();
         let epoch_ref = s.ui.cache_epoch.clone();
         let my_epoch = epoch_ref.load(Ordering::Relaxed);
-        let _ = rune::task::spawn("animo-fetch-entity-img", move || {
-            let store = LocalStore::open_default();
-            if let Some(cached) = store.as_ref().and_then(|st| st.read_named_image_bytes(&key)) {
-                sender.send(BgEvent::EntityImageBytesReady {
-                    key,
-                    epoch: my_epoch,
-                    bytes: cached,
-                });
-                return;
-            }
-            if offline {
-                sender.send(BgEvent::EntityImageFailed {
-                    key,
-                    epoch: my_epoch,
-                });
-                return;
-            }
-            match fetch_image_bytes(&url, Arc::new(NativeTlsConnector)) {
-                Ok(bytes) => {
-                    if epoch_ref.load(Ordering::Relaxed) == my_epoch
-                        && let Some(st) = store.as_ref()
-                    {
-                        let _ = st.write_named_image_bytes(&key, &bytes);
-                    }
-                    sender.send(BgEvent::EntityImageBytesReady {
-                        key,
-                        epoch: my_epoch,
-                        bytes,
-                    });
-                }
-                Err(_) => sender.send(BgEvent::EntityImageFailed {
-                    key,
-                    epoch: my_epoch,
-                }),
-            }
+        s.ui.img_pool.enqueue(ImageJob::Entity {
+            key,
+            url,
+            offline,
+            epoch: my_epoch,
+            epoch_ref,
+            sender,
         });
     }
 
     for (media_id, url) in targets {
-        if s.ui.cover_images.contains_key(&media_id)
-            || s.ui.cover_pending.contains(&media_id)
-            || s.ui.cover_attempted.contains(&media_id)
-        {
+        if s.ui.cover_images.contains_key(&media_id) {
+            s.ui.cover_images.touch(&media_id);
+            continue;
+        }
+        if s.ui.cover_pending.contains(&media_id) || s.ui.cover_attempted.contains(&media_id) {
             continue;
         }
         if s.ui.cover_pending.len() >= 4 {
@@ -1331,41 +1898,13 @@ fn queue_visible_covers(s: &mut AppHostState) {
         let sender = s.ui.bg.clone();
         let epoch_ref = s.ui.cache_epoch.clone();
         let my_epoch = epoch_ref.load(Ordering::Relaxed);
-        let _ = rune::task::spawn("animo-fetch-cover", move || {
-            let store = LocalStore::open_default();
-            if let Some(cached) = store.as_ref().and_then(|st| st.read_poster_bytes(media_id)) {
-                sender.send(BgEvent::CoverBytesReady {
-                    media_id,
-                    epoch: my_epoch,
-                    bytes: cached,
-                });
-                return;
-            }
-            if offline {
-                sender.send(BgEvent::CoverFailed {
-                    media_id,
-                    epoch: my_epoch,
-                });
-                return;
-            }
-            match fetch_image_bytes(&url, Arc::new(NativeTlsConnector)) {
-                Ok(bytes) => {
-                    if epoch_ref.load(Ordering::Relaxed) == my_epoch
-                        && let Some(st) = store.as_ref()
-                    {
-                        let _ = st.write_poster_bytes(media_id, &bytes);
-                    }
-                    sender.send(BgEvent::CoverBytesReady {
-                        media_id,
-                        epoch: my_epoch,
-                        bytes,
-                    });
-                }
-                Err(_) => sender.send(BgEvent::CoverFailed {
-                    media_id,
-                    epoch: my_epoch,
-                }),
-            }
+        s.ui.img_pool.enqueue(ImageJob::Cover {
+            media_id,
+            url,
+            offline,
+            epoch: my_epoch,
+            epoch_ref,
+            sender,
         });
     }
 }
@@ -1398,6 +1937,13 @@ pub fn poll(s: &mut AppHostState, now: f64, tx: &mut Tx) -> bool {
     };
     s.ui.last_poll_secs = Some(now);
     let dt_ms = (dt_secs * 1000.0).round() as u32;
+
+    if s.ui.disk_io.has_dirty()
+        && !s.ui.disk_io.flush_if_due(now)
+        && let Some(delay) = s.ui.disk_io.remaining_debounce(now)
+    {
+        tx.wake_after(delay);
+    }
 
     let observed_w = s.ui.last_viewport_w.get();
     if observed_w.is_finite() && observed_w > 0.0 {
@@ -1536,13 +2082,27 @@ pub fn poll(s: &mut AppHostState, now: f64, tx: &mut Tx) -> bool {
                 }
                 s.ui.cover_pending.remove(&media_id);
                 let img = s.ui.image_cache.load(bytes);
-                s.ui.cover_images.insert(media_id, img);
+                if let Some(evicted_id) = s.ui.cover_images.insert(media_id, img) {
+                    s.ui.cover_attempted.remove(&evicted_id);
+                }
             }
             BgEvent::CoverFailed { media_id, epoch } => {
                 if epoch != current_epoch {
                     continue;
                 }
                 s.ui.cover_pending.remove(&media_id);
+            }
+            BgEvent::BrowseCached {
+                cache_key,
+                items,
+                page_info,
+            } => {
+                s.core.browse_cache_insert(cache_key.clone(), items.clone(), page_info);
+                if s.core.browse_cache_key(s.core.browse_page) == cache_key {
+                    s.core.browse_live_items = items;
+                    s.core.browse_page_info = page_info;
+                    s.core.browse_live_active = true;
+                }
             }
             BgEvent::MediaDetailLoaded {
                 media_id,
@@ -1640,7 +2200,9 @@ pub fn poll(s: &mut AppHostState, now: f64, tx: &mut Tx) -> bool {
                 }
                 s.ui.entity_pending.remove(&key);
                 let img = s.ui.image_cache.load(bytes);
-                s.ui.entity_images.insert(key, img);
+                if let Some(evicted_key) = s.ui.entity_images.insert(key, img) {
+                    s.ui.entity_attempted.remove(&evicted_key);
+                }
             }
             BgEvent::EntityImageFailed { key, epoch } => {
                 if epoch != current_epoch {
@@ -2258,5 +2820,51 @@ mod tests {
             animo_core::ListStatus::Planning
         );
         assert!(rt.find("detail-status-dd").is_some());
+    }
+
+    #[test]
+    fn disk_io_queue_coalesces_dirty_writes_and_flushes_on_deadline() {
+        let mut q = DiskIoQueue::default();
+        let sample = animo_core::fixtures::synthetic_media();
+        let names = vec!["Favs".to_owned()];
+
+        // Rapid mutations within the 2.0s quiet window coalesce into 1 Anime write + 1 Settings write.
+        q.mark_list_dirty(MediaType::Anime, sample.clone(), names.clone(), 1.0);
+        q.mark_list_dirty(MediaType::Anime, sample.clone(), names.clone(), 1.5);
+        q.mark_settings_dirty(animo_core::Settings::default(), 2.0);
+        assert!(q.has_dirty());
+        assert!(!q.flush_if_due(3.5)); // deadline = 4.0
+        assert_eq!(q.flushed_jobs_count, 0);
+
+        assert!(q.flush_if_due(4.1));
+        assert!(!q.has_dirty());
+        assert_eq!(q.flushed_jobs_count, 2); // 1 settings + 1 anime (coalesced)
+
+        // Clearing cache drops pending dirty list writes so deleted files are never resurrected.
+        q.mark_list_dirty(MediaType::Manga, sample, names, 5.0);
+        q.clear_cache();
+        assert!(!q.has_dirty());
+        assert_eq!(q.flushed_jobs_count, 3); // only ClearCache
+    }
+
+    #[test]
+    fn lru_cache_evicts_least_recently_used_and_respects_touch() {
+        let mut cache = LruCache::new(3);
+        assert_eq!(cache.insert(1, "a"), None);
+        assert_eq!(cache.insert(2, "b"), None);
+        assert_eq!(cache.insert(3, "c"), None);
+        assert_eq!(cache.len(), 3);
+
+        // Touch 1 so 2 becomes least-recently-used.
+        cache.touch(&1);
+        assert_eq!(cache.insert(4, "d"), Some(2));
+        assert!(!cache.contains_key(&2));
+        assert!(cache.contains_key(&1));
+        assert!(cache.contains_key(&3));
+        assert!(cache.contains_key(&4));
+        assert_eq!(cache.len(), 3);
+
+        cache.clear();
+        assert!(cache.is_empty());
     }
 }

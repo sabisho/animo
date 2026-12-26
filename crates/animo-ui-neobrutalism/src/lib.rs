@@ -248,19 +248,30 @@ pub fn run() {
                 let mut host = AppHostState::default();
                 if let Some(store) = animo_core::LocalStore::open_default() {
                     host.core.settings = store.load_settings();
+                    if let Some(saved_lists) = &host.core.settings.custom_lists {
+                        host.core.custom_lists = saved_lists.clone();
+                    }
                     host.ui.client_id_edit =
                         rune::TextEdit::new(&host.core.settings.anilist_client_id);
                 }
-                // Non-blocking off-UI cache restore & session restore (skip during `--snap`).
+                // Non-blocking off-UI cache restore, poster LRU sweep, & session restore (skip during `--snap`).
                 let is_snap = std::env::args().any(|a| a.starts_with("--snap"));
                 if !is_snap {
+                    let _ = rune::task::spawn("animo-poster-sweep", || {
+                        if let Some(store) = animo_core::LocalStore::open_default() {
+                            let _ = store.sweep_poster_cache();
+                        }
+                    });
                     let sender_cache = host.ui.bg.clone();
                     let _ = rune::task::spawn("animo-load-cached-lists", move || {
                         let Some(store) = animo_core::LocalStore::open_default() else {
                             return;
                         };
                         for mt in [animo_core::MediaType::Anime, animo_core::MediaType::Manga] {
-                            if let Some((items, custom_list_names)) = store.load_synced_list(mt) {
+                            if let Some((items, custom_list_names, fetched_at)) =
+                                store.load_synced_list_with_meta(mt)
+                            {
+                                let _ = fetched_at;
                                 sender_cache.send(shell::BgEvent::ListSynced {
                                     media_type: mt,
                                     items,

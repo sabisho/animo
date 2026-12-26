@@ -3,7 +3,7 @@
 use rune_json::JsonWriter;
 
 use crate::api::{AniListClient, ApiError, RateLimitState};
-use crate::model::{ListStatus, MediaListEntry, MediaType, SimpleDate};
+use crate::model::{CustomList, ListStatus, MediaListEntry, MediaType, SimpleDate};
 
 /// Remote mutation payload executed off-UI after an optimistic local state update.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +16,7 @@ pub enum RemoteMutation {
     DeleteEntry {
         media_id: i32,
         entry_id: i32,
+        media_type: MediaType,
         rollback: MediaListEntry,
     },
     ToggleFavouriteMedia {
@@ -51,6 +52,10 @@ pub enum RemoteMutation {
     MarkNotificationsRead {
         rollback_unread_ids: Vec<u64>,
     },
+    UpdateCustomLists {
+        lists: Vec<CustomList>,
+        rollback: Vec<CustomList>,
+    },
 }
 
 /// Reconciled server payload returned when a [`RemoteMutation`] succeeds.
@@ -62,6 +67,7 @@ pub enum MutationResult {
         rate_limit: RateLimitState,
     },
     EntryDeleted {
+        media_type: MediaType,
         rate_limit: RateLimitState,
     },
     FavouriteToggled {
@@ -79,6 +85,9 @@ pub enum MutationResult {
         rate_limit: RateLimitState,
     },
     NotificationsRead {
+        rate_limit: RateLimitState,
+    },
+    CustomListsUpdated {
         rate_limit: RateLimitState,
     },
 }
@@ -150,6 +159,24 @@ query ResetUnread {
   Page(page: 1, perPage: 1) {
     notifications(resetNotificationCount: true) {
       ... on AiringNotification { id }
+    }
+  }
+}
+"#;
+
+pub const UPDATE_USER_CUSTOM_LISTS_MUTATION: &str = r#"
+mutation UpdateCustomLists(
+  $animeOptions: MediaListOptionsInput,
+  $mangaOptions: MediaListOptionsInput
+) {
+  UpdateUser(
+    animeListOptions: $animeOptions,
+    mangaListOptions: $mangaOptions
+  ) {
+    id
+    mediaListOptions {
+      animeList { customLists }
+      mangaList { customLists }
     }
   }
 }
@@ -285,10 +312,15 @@ pub fn execute_remote_mutation(
                 rate_limit: resp.rate_limit,
             })
         }
-        RemoteMutation::DeleteEntry { entry_id, .. } => {
+        RemoteMutation::DeleteEntry {
+            entry_id,
+            media_type,
+            ..
+        } => {
             let vars = encode_delete_entry_vars(*entry_id)?;
             let resp = client.execute(DELETE_MEDIA_LIST_ENTRY_MUTATION, Some(&vars), offline_read_only)?;
             Ok(MutationResult::EntryDeleted {
+                media_type: *media_type,
                 rate_limit: resp.rate_limit,
             })
         }
@@ -373,7 +405,38 @@ pub fn execute_remote_mutation(
                 rate_limit: resp.rate_limit,
             })
         }
+        RemoteMutation::UpdateCustomLists { lists, .. } => {
+            let vars = encode_update_custom_lists_vars(lists)?;
+            let resp =
+                client.execute(UPDATE_USER_CUSTOM_LISTS_MUTATION, Some(&vars), offline_read_only)?;
+            Ok(MutationResult::CustomListsUpdated {
+                rate_limit: resp.rate_limit,
+            })
+        }
     }
+}
+
+/// Encodes variables for [`UPDATE_USER_CUSTOM_LISTS_MUTATION`], updating `customLists` on both
+/// `animeListOptions` and `mangaListOptions`.
+pub fn encode_update_custom_lists_vars(lists: &[CustomList]) -> Result<String, ApiError> {
+    let mut out = String::new();
+    let mut w = JsonWriter::compact(&mut out);
+    let map_err = |e: rune_json::JsonError| ApiError::Json(e.to_string());
+    w.begin_object().map_err(map_err)?;
+    for key in ["animeOptions", "mangaOptions"] {
+        w.key(key).map_err(map_err)?;
+        w.begin_object().map_err(map_err)?;
+        w.key("customLists").map_err(map_err)?;
+        w.begin_array().map_err(map_err)?;
+        for item in lists {
+            w.str(&item.name).map_err(map_err)?;
+        }
+        w.end_array().map_err(map_err)?;
+        w.end_object().map_err(map_err)?;
+    }
+    w.end_object().map_err(map_err)?;
+    w.finish().map_err(map_err)?;
+    Ok(out)
 }
 
 /// Encodes variables for [`SAVE_TEXT_ACTIVITY_MUTATION`].
@@ -442,5 +505,35 @@ mod tests {
 
         let like = encode_toggle_like_vars(9).expect("like vars");
         assert!(like.contains("\"type\":\"ACTIVITY\""));
+
+        let cl_raw = encode_update_custom_lists_vars(&[
+            CustomList {
+                name: "Cozy".to_owned(),
+                is_public: true,
+            },
+            CustomList {
+                name: "Rewatch".to_owned(),
+                is_public: false,
+            },
+        ])
+        .expect("custom lists vars");
+        let cl_doc = rune_json::parse(&cl_raw).expect("valid custom lists json");
+        let cl_root = cl_doc.root();
+        assert_eq!(
+            cl_root
+                .get("animeOptions")
+                .and_then(|o| o.get("customLists"))
+                .and_then(|a| a.iter_array())
+                .map(|it| it.filter_map(|x| x.as_str()).collect::<Vec<_>>()),
+            Some(vec!["Cozy", "Rewatch"])
+        );
+        assert_eq!(
+            cl_root
+                .get("mangaOptions")
+                .and_then(|o| o.get("customLists"))
+                .and_then(|a| a.iter_array())
+                .map(|it| it.filter_map(|x| x.as_str()).collect::<Vec<_>>()),
+            Some(vec!["Cozy", "Rewatch"])
+        );
     }
 }

@@ -4,7 +4,7 @@
 //! animations, sidebar width/collapse, dropdown open flags, calendar popup state). Every UI crate
 //! keeps its own `UiState` beside `AppState`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Maximum number of cached `Browse` pages retained in memory (LRU eviction).
 pub const BROWSE_CACHE_MAX_ENTRIES: usize = 32;
@@ -98,6 +98,14 @@ pub struct AppState {
     pub rate_limit: RateLimitState,
     pub host_online: bool,
     pub auth_status: AuthStatus,
+    pub in_flight_requests: BTreeSet<String>,
+    pub browse_fetched_at: BTreeMap<String, u64>,
+    pub detail_fetched_at: BTreeMap<i32, u64>,
+    pub character_fetched_at: BTreeMap<i32, u64>,
+    pub staff_fetched_at: BTreeMap<i32, u64>,
+    pub studio_fetched_at: BTreeMap<String, u64>,
+    pub feed_fetched_at: Option<u64>,
+    pub synced_list_fetched_at: [Option<u64>; 2],
 }
 
 impl Default for AppState {
@@ -180,11 +188,32 @@ impl Default for AppState {
             rate_limit: RateLimitState::default(),
             host_online: true,
             auth_status: AuthStatus::SignedOut,
+            in_flight_requests: BTreeSet::new(),
+            browse_fetched_at: BTreeMap::new(),
+            detail_fetched_at: BTreeMap::new(),
+            character_fetched_at: BTreeMap::new(),
+            staff_fetched_at: BTreeMap::new(),
+            studio_fetched_at: BTreeMap::new(),
+            feed_fetched_at: None,
+            synced_list_fetched_at: [None, None],
         }
     }
 }
 
 impl AppState {
+    /// Marks a GraphQL request key as in-flight; returns `false` if already running (dedupe).
+    pub fn begin_in_flight(&mut self, key: impl Into<String>) -> bool {
+        self.in_flight_requests.insert(key.into())
+    }
+
+    pub fn end_in_flight(&mut self, key: &str) {
+        self.in_flight_requests.remove(key);
+    }
+
+    pub fn is_in_flight(&self, key: &str) -> bool {
+        self.in_flight_requests.contains(key)
+    }
+
     /// Returns schedule slots for the selected day (honoring `My List Only`).
     pub fn filtered_schedule(&self) -> Vec<&ScheduleSlot> {
         self.schedule
@@ -1089,5 +1118,178 @@ mod tests {
         assert_eq!(s.browse_page, 1);
         assert!(s.settings.show_adult_content);
         assert!(fx_adult.iter().any(|e| matches!(e, AppEffect::FetchBrowsePage { .. })));
+    }
+
+    #[test]
+    fn custom_lists_persist_sync_rollback_and_retry() {
+        use crate::api::auth::AuthStatus;
+        use crate::api::mutations::RemoteMutation;
+
+        let mut s = AppState {
+            auth_status: AuthStatus::SignedIn {
+                username: "tester".to_owned(),
+                viewer_id: 42,
+                avatar_url: None,
+            },
+            ..Default::default()
+        };
+        let initial_len = s.custom_lists.len();
+
+        // 1. AddCustomList persists locally + emits UpdateCustomLists mutation.
+        let fx_add = dispatch(
+            &mut s,
+            AppAction::AddCustomList {
+                name: "Weekend Picks".to_owned(),
+            },
+        );
+        assert!(fx_add.contains(&AppEffect::PersistSettings));
+        let add_mut = fx_add
+            .iter()
+            .find_map(|e| match e {
+                AppEffect::ExecuteMutation(m) => Some(m.clone()),
+                _ => None,
+            })
+            .expect("expected UpdateCustomLists mutation on add");
+        assert!(matches!(add_mut, RemoteMutation::UpdateCustomLists { .. }));
+        assert_eq!(s.custom_lists.len(), initial_len + 1);
+        assert_eq!(
+            s.settings.custom_lists.as_ref().map(Vec::len),
+            Some(initial_len + 1)
+        );
+
+        // 2. MutationFailed rolls back both `custom_lists` and `settings.custom_lists`.
+        let fx_fail = dispatch(
+            &mut s,
+            AppAction::MutationFailed {
+                mutation: add_mut,
+                message: "server error".to_owned(),
+                unauthorized: false,
+            },
+        );
+        assert!(fx_fail.contains(&AppEffect::PersistSettings));
+        assert_eq!(s.custom_lists.len(), initial_len);
+        assert_eq!(
+            s.settings.custom_lists.as_ref().map(Vec::len),
+            Some(initial_len)
+        );
+        let retry_id = s.toasts.last().unwrap().id;
+        let fx_retry = dispatch(&mut s, AppAction::RetryToast { id: retry_id });
+        assert!(fx_retry.iter().any(|e| matches!(
+            e,
+            AppEffect::ExecuteMutation(RemoteMutation::UpdateCustomLists { .. })
+        )));
+        assert_eq!(s.custom_lists.len(), initial_len + 1);
+
+        // 3. ToggleCustomListPublic persists + emits UpdateCustomLists and rolls back when offline.
+        let idx = s.custom_lists.len() - 1;
+        let was_public = s.custom_lists[idx].is_public;
+        let fx_toggle = dispatch(&mut s, AppAction::ToggleCustomListPublic { index: idx });
+        assert!(fx_toggle.contains(&AppEffect::PersistSettings));
+        assert!(fx_toggle.iter().any(|e| matches!(
+            e,
+            AppEffect::ExecuteMutation(RemoteMutation::UpdateCustomLists { .. })
+        )));
+        assert_eq!(s.custom_lists[idx].is_public, !was_public);
+
+        dispatch(&mut s, AppAction::SetHostOnline(false));
+        let fx_off = dispatch(&mut s, AppAction::ConfirmDeleteCustomList { index: idx });
+        assert!(!fx_off.iter().any(|e| matches!(e, AppEffect::ExecuteMutation(_))));
+        assert!(!fx_off.contains(&AppEffect::PersistSettings));
+        assert_eq!(s.custom_lists.len(), initial_len + 1);
+    }
+
+    #[test]
+    fn entry_deleted_persists_only_changed_media_type() {
+        use crate::api::mutations::MutationResult;
+
+        let mut s = AppState::default();
+        let fx = dispatch(
+            &mut s,
+            AppAction::MutationSucceeded(MutationResult::EntryDeleted {
+                media_type: MediaType::Manga,
+                rate_limit: RateLimitState::default(),
+            }),
+        );
+        let persisted: Vec<MediaType> = fx
+            .into_iter()
+            .filter_map(|e| match e {
+                AppEffect::PersistSyncedList { media_type, .. } => Some(media_type),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(persisted, vec![MediaType::Manga]);
+    }
+
+    #[test]
+    fn clear_cache_resets_all_in_memory_caches() {
+        let mut s = AppState::default();
+        s.browse_cache_insert("b1".to_owned(), Vec::new(), PageInfo::default());
+        s.browse_live_items.push(s.media[0].clone());
+        s.browse_live_active = true;
+        s.detail_cache_insert(101, MediaDetailData::default());
+        s.character_cache_insert(301, CharacterDetailData::default());
+        s.staff_cache_insert(401, StaffDetailData::default());
+        s.studio_cache_insert("s1".to_owned(), StudioDetailData::default());
+
+        let fx = dispatch(&mut s, AppAction::ClearCache);
+        assert!(fx.contains(&AppEffect::ClearCache));
+        assert!(s.browse_cache.is_empty());
+        assert!(s.browse_cache_order.is_empty());
+        assert!(s.browse_live_items.is_empty());
+        assert!(!s.browse_live_active);
+        assert!(s.detail_cache.is_empty());
+        assert!(s.character_cache.is_empty());
+        assert!(s.staff_cache.is_empty());
+        assert!(s.studio_cache.is_empty());
+    }
+
+    #[test]
+    fn sign_out_emits_disk_wipe_and_clears_personal_state() {
+        use crate::api::auth::AuthStatus;
+
+        let mut s = AppState {
+            auth_status: AuthStatus::SignedIn {
+                username: "tester".to_owned(),
+                viewer_id: 42,
+                avatar_url: None,
+            },
+            ..Default::default()
+        };
+        s.detail_cache_insert(101, MediaDetailData::default());
+        s.browse_cache_insert("b1".to_owned(), Vec::new(), PageInfo::default());
+        s.feed_live_loaded = true;
+        assert!(s.media.iter().any(|m| m.list_entry.is_some()));
+
+        let fx = dispatch(&mut s, AppAction::SignOut);
+        assert!(fx.contains(&AppEffect::DeleteStoredToken));
+        assert!(fx.contains(&AppEffect::DeleteSyncedLists));
+        assert_eq!(s.auth_status, AuthStatus::SignedOut);
+        assert!(s.media.iter().all(|m| m.list_entry.is_none() && !m.is_favourite));
+        assert!(s.feed.is_empty());
+        assert!(!s.feed_live_loaded);
+        assert!(s.detail_cache.is_empty());
+        assert!(s.browse_cache.is_empty());
+    }
+
+    #[test]
+    fn in_flight_request_deduplication_prevents_duplicate_fetches() {
+        let mut s = AppState::default();
+        let fx1 = dispatch(&mut s, AppAction::FetchMediaDetail { media_id: 101 });
+        assert_eq!(fx1, vec![AppEffect::FetchMediaDetail { media_id: 101 }]);
+
+        // Second identical request while in-flight is deduplicated cleanly.
+        let fx2 = dispatch(&mut s, AppAction::FetchMediaDetail { media_id: 101 });
+        assert!(fx2.is_empty());
+
+        // Completing or failing clears the in-flight marker so retries work.
+        dispatch(
+            &mut s,
+            AppAction::MediaDetailFailed {
+                media_id: 101,
+                message: "timeout".to_owned(),
+            },
+        );
+        let fx3 = dispatch(&mut s, AppAction::FetchMediaDetail { media_id: 101 });
+        assert_eq!(fx3, vec![AppEffect::FetchMediaDetail { media_id: 101 }]);
     }
 }

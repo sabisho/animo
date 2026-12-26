@@ -532,6 +532,8 @@ pub struct Settings {
     pub show_adult_content: bool,
     /// Public AniList OAuth2 `client_id` (digits only, NEVER a secret/token).
     pub anilist_client_id: String,
+    /// Persisted custom list definitions (`None` before first explicit save).
+    pub custom_lists: Option<Vec<CustomList>>,
 }
 
 impl Default for Settings {
@@ -553,6 +555,7 @@ impl Default for Settings {
             hide_spoilers_default: true,
             show_adult_content: false,
             anilist_client_id: String::new(),
+            custom_lists: None,
         }
     }
 }

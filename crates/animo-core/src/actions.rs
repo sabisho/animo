@@ -347,6 +347,7 @@ pub enum AppEffect {
         title_lang: TitleLang,
     },
     DeleteStoredToken,
+    DeleteSyncedLists,
 }
 
 /// Executes a typed [`AppAction`] against [`AppState`] and returns the resulting [`AppEffect`]s.
@@ -415,32 +416,70 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
                     Route::Detail { media_id }
                         if !state.settings.offline_read_only
                             && state.host_online
-                            && !state.detail_cache.contains_key(&media_id)
                             && (is_live_ctx || media_id > 1000) =>
                     {
-                        state.detail_loading_id = Some(media_id);
-                        state.detail_error = None;
-                        effects.push(AppEffect::FetchMediaDetail { media_id });
+                        let status = state.find_media(media_id).map(|m| m.status);
+                        let ttl = crate::cache::detail_ttl_secs(status);
+                        let needs_fetch = !state.detail_cache.contains_key(&media_id)
+                            || state.detail_fetched_at.get(&media_id).is_some_and(|&ts| {
+                                crate::cache::evaluate_swr_refresh(
+                                    ts,
+                                    crate::cache::unix_now_secs(),
+                                    ttl,
+                                    state.rate_limit.remaining,
+                                ) == crate::cache::RefreshDecision::Revalidate
+                            });
+                        if needs_fetch && state.begin_in_flight(format!("detail|{media_id}")) {
+                            if !state.detail_cache.contains_key(&media_id) {
+                                state.detail_loading_id = Some(media_id);
+                            }
+                            state.detail_error = None;
+                            effects.push(AppEffect::FetchMediaDetail { media_id });
+                        }
                     }
                     Route::Character { id }
                         if !state.settings.offline_read_only
                             && state.host_online
-                            && !state.character_cache.contains_key(&id)
                             && (is_live_ctx || id > 1000) =>
                     {
-                        state.character_loading_id = Some(id);
-                        state.character_error = None;
-                        effects.push(AppEffect::FetchCharacterDetail { id });
+                        let needs_fetch = !state.character_cache.contains_key(&id)
+                            || state.character_fetched_at.get(&id).is_some_and(|&ts| {
+                                crate::cache::evaluate_swr_refresh(
+                                    ts,
+                                    crate::cache::unix_now_secs(),
+                                    crate::cache::TTL_ENTITY_SECS,
+                                    state.rate_limit.remaining,
+                                ) == crate::cache::RefreshDecision::Revalidate
+                            });
+                        if needs_fetch && state.begin_in_flight(format!("char|{id}")) {
+                            if !state.character_cache.contains_key(&id) {
+                                state.character_loading_id = Some(id);
+                            }
+                            state.character_error = None;
+                            effects.push(AppEffect::FetchCharacterDetail { id });
+                        }
                     }
                     Route::Staff { id }
                         if !state.settings.offline_read_only
                             && state.host_online
-                            && !state.staff_cache.contains_key(&id)
                             && (is_live_ctx || id > 1000) =>
                     {
-                        state.staff_loading_id = Some(id);
-                        state.staff_error = None;
-                        effects.push(AppEffect::FetchStaffDetail { id });
+                        let needs_fetch = !state.staff_cache.contains_key(&id)
+                            || state.staff_fetched_at.get(&id).is_some_and(|&ts| {
+                                crate::cache::evaluate_swr_refresh(
+                                    ts,
+                                    crate::cache::unix_now_secs(),
+                                    crate::cache::TTL_ENTITY_SECS,
+                                    state.rate_limit.remaining,
+                                ) == crate::cache::RefreshDecision::Revalidate
+                            });
+                        if needs_fetch && state.begin_in_flight(format!("staff|{id}")) {
+                            if !state.staff_cache.contains_key(&id) {
+                                state.staff_loading_id = Some(id);
+                            }
+                            state.staff_error = None;
+                            effects.push(AppEffect::FetchStaffDetail { id });
+                        }
                     }
                     Route::Studio { id }
                         if !state.settings.offline_read_only
@@ -448,8 +487,19 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
                             && (is_live_ctx || id > 1000) =>
                     {
                         let cache_key = state.studio_cache_key(id, 1);
-                        if !state.studio_cache.contains_key(&cache_key) {
-                            state.studio_loading_key = Some(cache_key.clone());
+                        let needs_fetch = !state.studio_cache.contains_key(&cache_key)
+                            || state.studio_fetched_at.get(&cache_key).is_some_and(|&ts| {
+                                crate::cache::evaluate_swr_refresh(
+                                    ts,
+                                    crate::cache::unix_now_secs(),
+                                    crate::cache::TTL_ENTITY_SECS,
+                                    state.rate_limit.remaining,
+                                ) == crate::cache::RefreshDecision::Revalidate
+                            });
+                        if needs_fetch && state.begin_in_flight(format!("studio|{cache_key}")) {
+                            if !state.studio_cache.contains_key(&cache_key) {
+                                state.studio_loading_key = Some(cache_key.clone());
+                            }
                             state.studio_error = None;
                             effects.push(AppEffect::FetchStudioDetail {
                                 cache_key,
@@ -481,6 +531,7 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
                 && state.detail_loading_id != Some(media_id)
                 && (matches!(state.auth_status, crate::api::auth::AuthStatus::SignedIn { .. })
                     || media_id > 1000)
+                && state.begin_in_flight(format!("detail|{media_id}"))
             {
                 state.detail_loading_id = Some(media_id);
                 state.detail_error = None;
@@ -596,15 +647,17 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
         AppAction::FetchStudioDetail { id, page } => {
             if !state.settings.offline_read_only && state.host_online {
                 let cache_key = state.studio_cache_key(id, page);
-                state.studio_loading_key = Some(cache_key.clone());
-                state.studio_error = None;
-                effects.push(AppEffect::FetchStudioDetail {
-                    cache_key,
-                    id,
-                    page: page.max(1),
-                    sort: state.studio_sort,
-                    main_only: state.studio_main_only,
-                });
+                if state.begin_in_flight(format!("studio|{cache_key}")) {
+                    state.studio_loading_key = Some(cache_key.clone());
+                    state.studio_error = None;
+                    effects.push(AppEffect::FetchStudioDetail {
+                        cache_key,
+                        id,
+                        page: page.max(1),
+                        sort: state.studio_sort,
+                        main_only: state.studio_main_only,
+                    });
+                }
             }
         }
         AppAction::ApplyStudioDetail {
@@ -614,12 +667,16 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             rate_limit,
         } => {
             state.rate_limit = rate_limit;
+            state.end_in_flight(&format!("studio|{cache_key}"));
             if state.studio_loading_key.as_deref() == Some(cache_key.as_str()) {
                 state.studio_loading_key = None;
             }
             if state.studio_error.as_ref().is_some_and(|(eid, _)| *eid == id) {
                 state.studio_error = None;
             }
+            state
+                .studio_fetched_at
+                .insert(cache_key.clone(), crate::cache::unix_now_secs());
             state.studio_cache_insert(cache_key, data);
         }
         AppAction::StudioDetailFailed {
@@ -627,6 +684,7 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             cache_key,
             message,
         } => {
+            state.end_in_flight(&format!("studio|{cache_key}"));
             if state.studio_loading_key.as_deref() == Some(cache_key.as_str()) {
                 state.studio_loading_key = None;
             }
@@ -754,7 +812,11 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             rate_limit,
         } => {
             state.rate_limit = rate_limit;
+            state.end_in_flight(&format!("browse|{cache_key}"));
             state.browse_loading = false;
+            state
+                .browse_fetched_at
+                .insert(cache_key.clone(), crate::cache::unix_now_secs());
             state.browse_cache_insert(cache_key.clone(), items.clone(), page_info);
             if state.browse_cache_key(state.browse_page) == cache_key {
                 state.browse_live_items = items;
@@ -763,11 +825,15 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             }
         }
         AppAction::BrowseFetchFailed(msg) => {
+            state.in_flight_requests.retain(|k| !k.starts_with("browse|"));
             state.browse_loading = false;
             state.push_toast("Browse Fetch Failed", msg, NoticeTone::Warning, None);
         }
         AppAction::FetchMediaDetail { media_id } => {
-            if !state.settings.offline_read_only && state.host_online {
+            if !state.settings.offline_read_only
+                && state.host_online
+                && state.begin_in_flight(format!("detail|{media_id}"))
+            {
                 state.detail_loading_id = Some(media_id);
                 state.detail_error = None;
                 effects.push(AppEffect::FetchMediaDetail { media_id });
@@ -779,6 +845,7 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             rate_limit,
         } => {
             state.rate_limit = rate_limit;
+            state.end_in_flight(&format!("detail|{media_id}"));
             if state.detail_loading_id == Some(media_id) {
                 state.detail_loading_id = None;
             }
@@ -800,16 +867,23 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
                     rec.list_entry = lm.list_entry.clone();
                 }
             }
+            state
+                .detail_fetched_at
+                .insert(media_id, crate::cache::unix_now_secs());
             state.detail_cache_insert(media_id, data);
         }
         AppAction::MediaDetailFailed { media_id, message } => {
+            state.end_in_flight(&format!("detail|{media_id}"));
             if state.detail_loading_id == Some(media_id) {
                 state.detail_loading_id = None;
             }
             state.detail_error = Some((media_id, message));
         }
         AppAction::FetchCharacterDetail { id } => {
-            if !state.settings.offline_read_only && state.host_online {
+            if !state.settings.offline_read_only
+                && state.host_online
+                && state.begin_in_flight(format!("char|{id}"))
+            {
                 state.character_loading_id = Some(id);
                 state.character_error = None;
                 effects.push(AppEffect::FetchCharacterDetail { id });
@@ -821,6 +895,7 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             rate_limit,
         } => {
             state.rate_limit = rate_limit;
+            state.end_in_flight(&format!("char|{id}"));
             if state.character_loading_id == Some(id) {
                 state.character_loading_id = None;
             }
@@ -831,16 +906,23 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             {
                 state.character_error = None;
             }
+            state
+                .character_fetched_at
+                .insert(id, crate::cache::unix_now_secs());
             state.character_cache_insert(id, data);
         }
         AppAction::CharacterDetailFailed { id, message } => {
+            state.end_in_flight(&format!("char|{id}"));
             if state.character_loading_id == Some(id) {
                 state.character_loading_id = None;
             }
             state.character_error = Some((id, message));
         }
         AppAction::FetchStaffDetail { id } => {
-            if !state.settings.offline_read_only && state.host_online {
+            if !state.settings.offline_read_only
+                && state.host_online
+                && state.begin_in_flight(format!("staff|{id}"))
+            {
                 state.staff_loading_id = Some(id);
                 state.staff_error = None;
                 effects.push(AppEffect::FetchStaffDetail { id });
@@ -852,6 +934,7 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             rate_limit,
         } => {
             state.rate_limit = rate_limit;
+            state.end_in_flight(&format!("staff|{id}"));
             if state.staff_loading_id == Some(id) {
                 state.staff_loading_id = None;
             }
@@ -862,9 +945,13 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             {
                 state.staff_error = None;
             }
+            state
+                .staff_fetched_at
+                .insert(id, crate::cache::unix_now_secs());
             state.staff_cache_insert(id, data);
         }
         AppAction::StaffDetailFailed { id, message } => {
+            state.end_in_flight(&format!("staff|{id}"));
             if state.staff_loading_id == Some(id) {
                 state.staff_loading_id = None;
             }
@@ -874,6 +961,7 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             if let crate::api::auth::AuthStatus::SignedIn { viewer_id, .. } = state.auth_status
                 && !state.settings.offline_read_only
                 && state.host_online
+                && state.begin_in_flight(format!("feed|{viewer_id}"))
             {
                 state.feed_loading = true;
                 state.feed_error = None;
@@ -885,12 +973,15 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
         }
         AppAction::ApplyFeed { items, rate_limit } => {
             state.rate_limit = rate_limit;
+            state.in_flight_requests.retain(|k| !k.starts_with("feed|"));
             state.feed_loading = false;
             state.feed_live_loaded = true;
             state.feed_error = None;
+            state.feed_fetched_at = Some(crate::cache::unix_now_secs());
             state.feed = items;
         }
         AppAction::FeedFetchFailed(msg) => {
+            state.in_flight_requests.retain(|k| !k.starts_with("feed|"));
             state.feed_loading = false;
             state.feed_error = Some(msg);
         }
@@ -1524,11 +1615,11 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
         AppAction::RemoveEntry { media_id } => {
             let lang = state.settings.title_lang;
             if let Some(idx) = ensure_media_in_library(state, media_id) {
-                let (prev, title) = {
+                let (prev, title, media_type) = {
                     let m = &mut state.media[idx];
                     let prev = m.list_entry.take();
                     let title = preferred_title(m, lang).to_owned();
-                    (prev, title)
+                    (prev, title, m.media_type)
                 };
                 if let Some(ref prev_entry) = prev {
                     sync_entry_across_caches(state, media_id, None);
@@ -1539,6 +1630,7 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
                             crate::api::mutations::RemoteMutation::DeleteEntry {
                                 media_id,
                                 entry_id,
+                                media_type,
                                 rollback: prev_entry.clone(),
                             },
                         )
@@ -1718,6 +1810,8 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             state.settings.show_adult_content = !state.settings.show_adult_content;
             state.browse_cache.clear();
             state.browse_cache_order.clear();
+            state.browse_fetched_at.clear();
+            state.in_flight_requests.retain(|k| !k.starts_with("browse|"));
             state.browse_live_active = false;
             state.browse_page = 1;
             effects.push(AppEffect::PersistSettings);
@@ -1744,25 +1838,66 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
                 .iter()
                 .any(|l| l.name.eq_ignore_ascii_case(trimmed))
             {
-                state.custom_list_error = Some("A custom list with that name already exists.".to_owned());
+                state.custom_list_error =
+                    Some("A custom list with that name already exists.".to_owned());
             } else {
                 state.custom_list_error = None;
+                let rollback = state.custom_lists.clone();
                 state.custom_lists.push(CustomList {
                     name: trimmed.to_owned(),
                     is_public: !state.settings.default_private,
                 });
-                state.push_toast("Custom List Added", trimmed.to_owned(), NoticeTone::Success, None);
+                let lists = state.custom_lists.clone();
+                state.settings.custom_lists = Some(lists.clone());
+                if queue_mutation(
+                    state,
+                    &mut effects,
+                    crate::api::mutations::RemoteMutation::UpdateCustomLists { lists, rollback },
+                ) {
+                    effects.push(AppEffect::PersistSettings);
+                    state.push_toast(
+                        "Custom List Added",
+                        trimmed.to_owned(),
+                        NoticeTone::Success,
+                        None,
+                    );
+                }
             }
         }
         AppAction::ToggleCustomListPublic { index } => {
-            if let Some(list) = state.custom_lists.get_mut(index) {
-                list.is_public = !list.is_public;
+            if index < state.custom_lists.len() {
+                let rollback = state.custom_lists.clone();
+                state.custom_lists[index].is_public = !state.custom_lists[index].is_public;
+                let lists = state.custom_lists.clone();
+                state.settings.custom_lists = Some(lists.clone());
+                if queue_mutation(
+                    state,
+                    &mut effects,
+                    crate::api::mutations::RemoteMutation::UpdateCustomLists { lists, rollback },
+                ) {
+                    effects.push(AppEffect::PersistSettings);
+                }
             }
         }
         AppAction::ConfirmDeleteCustomList { index } => {
             if index < state.custom_lists.len() {
+                let rollback = state.custom_lists.clone();
                 let removed = state.custom_lists.remove(index);
-                state.push_toast("Custom List Deleted", removed.name, NoticeTone::Warning, None);
+                let lists = state.custom_lists.clone();
+                state.settings.custom_lists = Some(lists.clone());
+                if queue_mutation(
+                    state,
+                    &mut effects,
+                    crate::api::mutations::RemoteMutation::UpdateCustomLists { lists, rollback },
+                ) {
+                    effects.push(AppEffect::PersistSettings);
+                    state.push_toast(
+                        "Custom List Deleted",
+                        removed.name,
+                        NoticeTone::Warning,
+                        None,
+                    );
+                }
             }
             if matches!(state.overlay, Some(Overlay::ConfirmDeleteCustomList { .. }))
                 && let Some(slot) = state.close_overlay()
@@ -1777,10 +1912,11 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             state.host_online = online;
         }
         AppAction::ClearCache => {
+            clear_in_memory_caches(state);
             effects.push(AppEffect::ClearCache);
             state.push_toast(
                 "Cache Cleared",
-                "Local JSON and poster cache removed.",
+                "Local JSON, in-memory, and poster caches removed.",
                 NoticeTone::Info,
                 None,
             );
@@ -1951,10 +2087,12 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
         }
         AppAction::SignOut => {
             state.auth_status = crate::api::auth::AuthStatus::SignedOut;
+            clear_personal_state_on_sign_out(state);
             effects.push(AppEffect::DeleteStoredToken);
+            effects.push(AppEffect::DeleteSyncedLists);
             state.push_toast(
                 "Signed Out",
-                "Removed stored AniList token from OS keychain.",
+                "Removed token and local account cache.",
                 NoticeTone::Info,
                 None,
             );
@@ -1992,30 +2130,36 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
                         });
                     }
                 }
-                MutationResult::EntryDeleted { rate_limit } => {
+                MutationResult::EntryDeleted {
+                    media_type,
+                    rate_limit,
+                } => {
                     state.rate_limit = rate_limit;
                     let custom_list_names: Vec<String> = state
                         .custom_lists
                         .iter()
                         .map(|l| l.name.clone())
                         .collect();
-                    for mt in [MediaType::Anime, MediaType::Manga] {
-                        let items: Vec<crate::model::Media> = state
-                            .media
-                            .iter()
-                            .filter(|m| m.media_type == mt)
-                            .cloned()
-                            .collect();
-                        effects.push(AppEffect::PersistSyncedList {
-                            media_type: mt,
-                            items,
-                            custom_list_names: custom_list_names.clone(),
-                        });
-                    }
+                    let items: Vec<crate::model::Media> = state
+                        .media
+                        .iter()
+                        .filter(|m| m.media_type == media_type)
+                        .cloned()
+                        .collect();
+                    effects.push(AppEffect::PersistSyncedList {
+                        media_type,
+                        items,
+                        custom_list_names,
+                    });
                 }
                 MutationResult::FavouriteToggled { rate_limit }
                 | MutationResult::NotificationsRead { rate_limit } => {
                     state.rate_limit = rate_limit;
+                }
+                MutationResult::CustomListsUpdated { rate_limit } => {
+                    state.rate_limit = rate_limit;
+                    state.settings.custom_lists = Some(state.custom_lists.clone());
+                    effects.push(AppEffect::PersistSettings);
                 }
                 MutationResult::ActivityPosted {
                     local_id,
@@ -2052,7 +2196,14 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             message,
             unauthorized,
         } => {
+            let persist_lists = matches!(
+                mutation,
+                crate::api::mutations::RemoteMutation::UpdateCustomLists { .. }
+            );
             rollback_mutation(state, &mutation);
+            if persist_lists {
+                effects.push(AppEffect::PersistSettings);
+            }
             if unauthorized {
                 state.auth_status = crate::api::auth::AuthStatus::SignedOut;
                 effects.push(AppEffect::DeleteStoredToken);
@@ -2109,12 +2260,14 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
                                 }
                                 (None, Some(cur_entry)) => {
                                     if let Some(entry_id) = cur_entry.id {
+                                        let media_type = state.media[idx].media_type;
                                         queue_mutation(
                                             state,
                                             &mut effects,
                                             crate::api::mutations::RemoteMutation::DeleteEntry {
                                                 media_id,
                                                 entry_id,
+                                                media_type,
                                                 rollback: cur_entry,
                                             },
                                         );
@@ -2160,6 +2313,54 @@ fn queue_mutation(
     }
     effects.push(AppEffect::ExecuteMutation(mutation));
     true
+}
+
+fn clear_in_memory_caches(state: &mut AppState) {
+    state.in_flight_requests.clear();
+    state.browse_cache.clear();
+    state.browse_cache_order.clear();
+    state.browse_fetched_at.clear();
+    state.browse_live_items.clear();
+    state.browse_live_active = false;
+    state.detail_cache.clear();
+    state.detail_cache_order.clear();
+    state.detail_fetched_at.clear();
+    state.detail_loading_id = None;
+    state.detail_error = None;
+    state.character_cache.clear();
+    state.character_cache_order.clear();
+    state.character_fetched_at.clear();
+    state.character_loading_id = None;
+    state.character_error = None;
+    state.staff_cache.clear();
+    state.staff_cache_order.clear();
+    state.staff_fetched_at.clear();
+    state.staff_loading_id = None;
+    state.staff_error = None;
+    state.studio_cache.clear();
+    state.studio_cache_order.clear();
+    state.studio_fetched_at.clear();
+    state.studio_loading_key = None;
+    state.studio_error = None;
+    state.feed_fetched_at = None;
+    state.synced_list_fetched_at = [None, None];
+}
+
+fn clear_personal_state_on_sign_out(state: &mut AppState) {
+    clear_in_memory_caches(state);
+    for m in &mut state.media {
+        m.list_entry = None;
+        m.is_favourite = false;
+    }
+    state.edit_draft = None;
+    if matches!(state.overlay, Some(Overlay::EditEntry { .. })) {
+        state.overlay = None;
+        state.overlay_return_focus = None;
+    }
+    state.feed.clear();
+    state.feed_live_loaded = false;
+    state.feed_loading = false;
+    state.feed_error = None;
 }
 
 fn ensure_media_in_library(state: &mut AppState, media_id: i32) -> Option<usize> {
@@ -2341,6 +2542,10 @@ fn rollback_mutation(state: &mut AppState, mutation: &crate::api::mutations::Rem
                 }
             }
         }
+        RemoteMutation::UpdateCustomLists { rollback, .. } => {
+            state.custom_lists = rollback.clone();
+            state.settings.custom_lists = Some(rollback.clone());
+        }
     }
 }
 
@@ -2470,6 +2675,10 @@ fn reapply_mutation_optimistic(
                 item.unread = false;
             }
         }
+        RemoteMutation::UpdateCustomLists { lists, .. } => {
+            state.custom_lists = lists.clone();
+            state.settings.custom_lists = Some(lists.clone());
+        }
     }
 }
 
@@ -2483,7 +2692,24 @@ fn queue_browse_fetch(state: &mut AppState, effects: &mut Vec<AppEffect>) {
         state.browse_page_info = info;
         state.browse_live_active = true;
         state.browse_loading = false;
-        return;
+        if let Some(&ts) = state.browse_fetched_at.get(&key) {
+            let decision = crate::cache::evaluate_swr_refresh(
+                ts,
+                crate::cache::unix_now_secs(),
+                crate::cache::TTL_BROWSE_SECS,
+                state.rate_limit.remaining,
+            );
+            if matches!(
+                decision,
+                crate::cache::RefreshDecision::Fresh
+                    | crate::cache::RefreshDecision::ServeStale
+                    | crate::cache::RefreshDecision::Paused
+            ) {
+                return;
+            }
+        } else {
+            return;
+        }
     }
     if state.rate_limit.remaining <= 2 {
         state.push_toast(
@@ -2492,6 +2718,9 @@ fn queue_browse_fetch(state: &mut AppState, effects: &mut Vec<AppEffect>) {
             NoticeTone::Warning,
             None,
         );
+        return;
+    }
+    if !state.begin_in_flight(format!("browse|{key}")) {
         return;
     }
     state.browse_loading = true;
