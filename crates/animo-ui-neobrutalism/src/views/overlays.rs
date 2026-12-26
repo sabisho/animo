@@ -15,9 +15,10 @@ use neo_brutalism_rune::{
 use rune::{El, ScrollSpec, SurfaceFit, Tx, col, el, row, text};
 
 use crate::shell::{AppHostState, EditDateTarget};
-use crate::theme::{focus_slot_key, from_calendar_date, to_calendar_date};
-
-const SCORE_PRESETS: [i32; 11] = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+use crate::theme::{
+    SCORE_PRESETS, focus_slot_key, from_calendar_date, score_preset_index, static_focus_slot_key,
+    to_calendar_date,
+};
 
 pub fn catalog_search_overlay(
     s: &AppHostState,
@@ -190,6 +191,11 @@ pub fn catalog_search_overlay(
             },
         );
         let modal_w = (ctx.viewport_size.0 - 48.0).clamp(240.0, 560.0);
+        let static_ret = s
+            .core
+            .overlay_return_focus
+            .and_then(static_focus_slot_key)
+            .or(Some("topbar-search"));
         modal_with_return(
             skin,
             ctx,
@@ -198,7 +204,7 @@ pub fn catalog_search_overlay(
             body,
             Some(footer),
             modal_w,
-            None,
+            static_ret,
             |st: &mut AppHostState, tx: &mut Tx| {
                 st.dispatch_action(AppAction::CloseOverlay, tx);
             },
@@ -280,10 +286,7 @@ pub fn edit_entry_overlay(
         .map(|&val| format_score(val, s.core.settings.score_format))
         .collect();
     let score_label_refs: Vec<&str> = score_labels_owned.iter().map(String::as_str).collect();
-    let score_idx = SCORE_PRESETS
-        .iter()
-        .position(|&val| (val - draft.score).abs() <= 5)
-        .unwrap_or(0);
+    let score_idx = score_preset_index(draft.score);
     let score_open = s.ui.open_dropdown_id.as_deref() == Some("edit-score-dd");
     let score_dd = dropdown_with_highlight(
         skin,
@@ -340,7 +343,8 @@ pub fn edit_entry_overlay(
         Breakpoint::Expanded
     };
     let today_cal = to_calendar_date(s.core.today);
-    let (vis_y, vis_m) = s.ui.edit_date_visible_ym;
+    let (start_vis_y, start_vis_m) = s.ui.edit_start_date_ym;
+    let (finish_vis_y, finish_vis_m) = s.ui.edit_finish_date_ym;
 
     let volumes_row = (media.media_type == MediaType::Manga).then(|| {
         let vol_max = media.volumes;
@@ -404,9 +408,17 @@ pub fn edit_entry_overlay(
     let (start_trigger, start_popover) = date_picker(
         skin,
         ctx,
-        DatePickerConfig::new("edit-start-date", start_sel, vis_y, vis_m, today_cal, start_open, bp)
-            .label("Start Date")
-            .view_mode(s.ui.edit_date_view_mode),
+        DatePickerConfig::new(
+            "edit-start-date",
+            start_sel,
+            start_vis_y,
+            start_vis_m,
+            today_cal,
+            start_open,
+            bp,
+        )
+        .label("Start Date")
+        .view_mode(s.ui.edit_start_date_mode),
         |st: &mut AppHostState, _tx: &mut Tx| {
             st.ui.open_dropdown_id = None;
             st.ui.edit_date_picker_open =
@@ -414,9 +426,9 @@ pub fn edit_entry_overlay(
                     None
                 } else {
                     if let Some(d) = st.core.edit_draft.as_ref().and_then(|x| x.started_at) {
-                        st.ui.edit_date_visible_ym = (d.year, d.month);
+                        st.ui.edit_start_date_ym = (d.year, d.month);
                     }
-                    st.ui.edit_date_view_mode = CalendarViewMode::Days;
+                    st.ui.edit_start_date_mode = CalendarViewMode::Days;
                     Some(EditDateTarget::Start)
                 };
         },
@@ -428,10 +440,10 @@ pub fn edit_entry_overlay(
             }
         },
         |st: &mut AppHostState, y, m, _tx: &mut Tx| {
-            st.ui.edit_date_visible_ym = (y, m);
+            st.ui.edit_start_date_ym = (y, m);
         },
         |st: &mut AppHostState, _tx: &mut Tx| {
-            st.ui.edit_date_view_mode = match st.ui.edit_date_view_mode {
+            st.ui.edit_start_date_mode = match st.ui.edit_start_date_mode {
                 CalendarViewMode::Days => CalendarViewMode::Months,
                 CalendarViewMode::Months => CalendarViewMode::Days,
             };
@@ -449,14 +461,14 @@ pub fn edit_entry_overlay(
         DatePickerConfig::new(
             "edit-finish-date",
             finish_sel,
-            vis_y,
-            vis_m,
+            finish_vis_y,
+            finish_vis_m,
             today_cal,
             finish_open,
             bp,
         )
         .label("Finish Date")
-        .view_mode(s.ui.edit_date_view_mode),
+        .view_mode(s.ui.edit_finish_date_mode),
         |st: &mut AppHostState, _tx: &mut Tx| {
             st.ui.open_dropdown_id = None;
             st.ui.edit_date_picker_open =
@@ -464,9 +476,9 @@ pub fn edit_entry_overlay(
                     None
                 } else {
                     if let Some(d) = st.core.edit_draft.as_ref().and_then(|x| x.completed_at) {
-                        st.ui.edit_date_visible_ym = (d.year, d.month);
+                        st.ui.edit_finish_date_ym = (d.year, d.month);
                     }
-                    st.ui.edit_date_view_mode = CalendarViewMode::Days;
+                    st.ui.edit_finish_date_mode = CalendarViewMode::Days;
                     Some(EditDateTarget::Completed)
                 };
         },
@@ -478,10 +490,10 @@ pub fn edit_entry_overlay(
             }
         },
         |st: &mut AppHostState, y, m, _tx: &mut Tx| {
-            st.ui.edit_date_visible_ym = (y, m);
+            st.ui.edit_finish_date_ym = (y, m);
         },
         |st: &mut AppHostState, _tx: &mut Tx| {
-            st.ui.edit_date_view_mode = match st.ui.edit_date_view_mode {
+            st.ui.edit_finish_date_mode = match st.ui.edit_finish_date_mode {
                 CalendarViewMode::Days => CalendarViewMode::Months,
                 CalendarViewMode::Months => CalendarViewMode::Days,
             };
@@ -631,7 +643,9 @@ pub fn edit_entry_overlay(
             active_popover,
         ))
     } else {
-        // Focus restoration is handled dynamically by `AppEffect::RestoreFocus` (zero leaks).
+        // `modal_with_return` requires `&'static str`; dynamic `EditCard(id)` slots are restored
+        // via `AppEffect::RestoreFocus` without leaking heap memory.
+        let static_ret = s.core.overlay_return_focus.and_then(static_focus_slot_key);
         Some((
             modal_with_return(
                 skin,
@@ -641,7 +655,7 @@ pub fn edit_entry_overlay(
                 body,
                 Some(actions),
                 modal_w,
-                None,
+                static_ret,
                 |st: &mut AppHostState, tx: &mut Tx| {
                     st.dispatch_action(AppAction::CloseOverlay, tx);
                 },
@@ -687,6 +701,8 @@ pub fn confirm_delete_list_overlay(
                 st.dispatch_action(AppAction::ConfirmDeleteCustomList { index }, tx);
             },
         ));
+    let return_key = s.core.overlay_return_focus.map(focus_slot_key);
+    let return_ref = return_key.as_deref();
     if is_compact {
         Some(bottom_sheet_with_return(
             skin,
@@ -694,13 +710,14 @@ pub fn confirm_delete_list_overlay(
             "confirm-delete-sheet",
             "Confirm Delete",
             col().w_full().gap(sp.s3).child(body).child(actions),
-            None,
+            return_ref,
             |st: &mut AppHostState, tx: &mut Tx| {
                 st.dispatch_action(AppAction::CloseOverlay, tx);
             },
         ))
     } else {
         let confirm_w = (ctx.viewport_size.0 - 48.0).clamp(240.0, 440.0);
+        let static_ret = s.core.overlay_return_focus.and_then(static_focus_slot_key);
         Some(modal_with_return(
             skin,
             ctx,
@@ -709,7 +726,7 @@ pub fn confirm_delete_list_overlay(
             body,
             Some(actions),
             confirm_w,
-            None,
+            static_ret,
             |st: &mut AppHostState, tx: &mut Tx| {
                 st.dispatch_action(AppAction::CloseOverlay, tx);
             },

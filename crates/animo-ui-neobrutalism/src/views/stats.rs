@@ -21,7 +21,7 @@ use crate::components::{
     responsive_poster_grid_metrics,
 };
 use crate::shell::AppHostState;
-use crate::theme::content_grid_width_dp;
+use crate::theme::{canvas_section_heading, content_grid_width_dp};
 
 pub fn stats_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Breakpoint) -> El {
     let c = skin.colors();
@@ -553,11 +553,7 @@ pub fn stats_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Brea
         ))
         .child(heatmap_card)
         .child(taste_row)
-        .child(
-            text(t.label_sm.format_text("Favourites"))
-                .font(t.label_sm.to_text_style())
-                .color(c.text_muted),
-        )
+        .child(canvas_section_heading(skin, "Favourites"))
         .child(poster_grid(cols, gap, favs))
         .child(fav_pager)
 }

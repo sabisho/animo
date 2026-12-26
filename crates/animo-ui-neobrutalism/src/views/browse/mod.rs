@@ -1,13 +1,9 @@
-//! Screen 3: `Browse & Seasonal` (`route_key: "browse"`).
-//!
-//! Full AniList-style filter deck (`ANIME | MANGA`, result count, `More Filters`, search + sort,
-//! primary filter row, removable active chips) + uniform poster grid with single full-width
-//! `+ Plan to Watch/Read` or status action button.
+//! Screen 3: `Browse` — Title-First catalog grid with AniList filters & active chip bar.
+
+mod filters;
 
 use animo_core::helpers::{format_label_readable, title_case_season};
-use animo_core::{
-    AppAction, BrowseListMode, BrowseSort, MediaFormat, MediaSeason, MediaStatus, MediaType,
-};
+use animo_core::{AppAction, BrowseListMode, BrowseSort, MediaFormat, MediaStatus, MediaType};
 use neo_brutalism_rune::{
     BadgeTone, Breakpoint, ButtonConfig, ButtonVariant, CardConfig, DropdownConfig,
     SearchInputConfig, Skin, ThemeContext, apply_inset_border_sides, badge, button, card,
@@ -15,79 +11,16 @@ use neo_brutalism_rune::{
 };
 use rune::{El, Tx, col, el, row, text};
 
+use self::filters::{
+    ANIME_FORMATS, MANGA_FORMATS, SEASONS, SOURCE_KEYS, SOURCE_LABELS, STATUSES, YEAR_PRESETS,
+    country_dropdown, source_label, status_filter_label,
+};
 use crate::components::{
     PosterCardMode, pager_footer, poster_card_sized_with_cover, poster_grid,
     responsive_poster_grid_metrics,
 };
 use crate::shell::AppHostState;
 use crate::theme::{SHORT_LANDSCAPE_MAX_H_DP, content_grid_width_dp};
-
-const ANIME_FORMATS: [MediaFormat; 7] = [
-    MediaFormat::Tv,
-    MediaFormat::TvShort,
-    MediaFormat::Movie,
-    MediaFormat::Special,
-    MediaFormat::Ova,
-    MediaFormat::Ona,
-    MediaFormat::Music,
-];
-const MANGA_FORMATS: [MediaFormat; 3] = [
-    MediaFormat::Manga,
-    MediaFormat::Novel,
-    MediaFormat::OneShot,
-];
-const COUNTRIES: [&str; 5] = ["Any Country", "JP", "KR", "CN", "TW"];
-const YEAR_PRESETS: [i32; 10] = [2027, 2026, 2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018];
-const SOURCE_KEYS: [&str; 7] = [
-    "ORIGINAL",
-    "MANGA",
-    "LIGHT_NOVEL",
-    "VISUAL_NOVEL",
-    "VIDEO_GAME",
-    "NOVEL",
-    "WEB_MANGA",
-];
-const SOURCE_LABELS: [&str; 8] = [
-    "Any Source",
-    "Original",
-    "Manga",
-    "Light Novel",
-    "Visual Novel",
-    "Video Game",
-    "Novel",
-    "Web Manga",
-];
-const SEASONS: [MediaSeason; 4] = [
-    MediaSeason::Winter,
-    MediaSeason::Spring,
-    MediaSeason::Summer,
-    MediaSeason::Fall,
-];
-
-fn source_label(raw: &str) -> &str {
-    SOURCE_KEYS
-        .iter()
-        .position(|&k| k.eq_ignore_ascii_case(raw))
-        .and_then(|i| SOURCE_LABELS.get(i + 1).copied())
-        .unwrap_or(raw)
-}
-const STATUSES: [MediaStatus; 5] = [
-    MediaStatus::Releasing,
-    MediaStatus::Finished,
-    MediaStatus::NotYetReleased,
-    MediaStatus::Hiatus,
-    MediaStatus::Cancelled,
-];
-
-fn status_filter_label(st: MediaStatus) -> &'static str {
-    match st {
-        MediaStatus::Releasing => "Airing / Ongoing",
-        MediaStatus::Finished => "Finished",
-        MediaStatus::NotYetReleased => "Upcoming",
-        MediaStatus::Hiatus => "On Hiatus",
-        MediaStatus::Cancelled => "Cancelled",
-    }
-}
 
 pub fn browse_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Breakpoint) -> El {
     let c = skin.colors();
@@ -421,38 +354,7 @@ pub fn browse_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Bre
             |st: &mut AppHostState, _tx: &mut Tx| st.ui.open_dropdown_id = None,
         )
     } else {
-        let c_idx = f
-            .country
-            .as_deref()
-            .and_then(|sel| COUNTRIES[1..].iter().position(|&x| x.eq_ignore_ascii_case(sel)))
-            .map_or(0, |i| i + 1);
-        let c_open = s.ui.open_dropdown_id.as_deref() == Some("browse-country-dd");
-        dropdown_with_highlight(
-            skin,
-            ctx,
-            DropdownConfig::new("browse-country-dd", &COUNTRIES, c_idx, c_open)
-                .highlighted(s.ui.dropdown_hi)
-                .width(dd_w(160.0)),
-            move |st: &mut AppHostState, _tx: &mut Tx| {
-                if st.ui.open_dropdown_id.as_deref() == Some("browse-country-dd") {
-                    st.ui.open_dropdown_id = None;
-                } else {
-                    st.ui.open_dropdown_id = Some("browse-country-dd".to_owned());
-                    st.ui.dropdown_hi = c_idx;
-                }
-            },
-            |st: &mut AppHostState, hi, _tx: &mut Tx| st.ui.dropdown_hi = hi,
-            |st: &mut AppHostState, idx, tx: &mut Tx| {
-                st.ui.open_dropdown_id = None;
-                let next = if idx == 0 {
-                    None
-                } else {
-                    COUNTRIES.get(idx).map(|&s| s.to_owned())
-                };
-                st.dispatch_action(AppAction::SetBrowseCountry(next), tx);
-            },
-            |st: &mut AppHostState, _tx: &mut Tx| st.ui.open_dropdown_id = None,
-        )
+        country_dropdown(s, skin, ctx, dd_w(160.0))
     };
 
     let mut year_opts_owned: Vec<String> = vec!["Any Year".to_owned()];
@@ -666,42 +568,7 @@ pub fn browse_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Bre
         }
         drawer_row = drawer_row.child(source_dd).child(list_mode_dd);
         if mt == MediaType::Anime {
-            let c_idx = f
-                .country
-                .as_deref()
-                .and_then(|sel| {
-                    COUNTRIES[1..]
-                        .iter()
-                        .position(|&x| x.eq_ignore_ascii_case(sel))
-                })
-                .map_or(0, |i| i + 1);
-            let c_open = s.ui.open_dropdown_id.as_deref() == Some("browse-country-dd");
-            drawer_row = drawer_row.child(dropdown_with_highlight(
-                skin,
-                ctx,
-                DropdownConfig::new("browse-country-dd", &COUNTRIES, c_idx, c_open)
-                    .highlighted(s.ui.dropdown_hi)
-                    .width(dd_w(155.0)),
-                move |st: &mut AppHostState, _tx: &mut Tx| {
-                    if st.ui.open_dropdown_id.as_deref() == Some("browse-country-dd") {
-                        st.ui.open_dropdown_id = None;
-                    } else {
-                        st.ui.open_dropdown_id = Some("browse-country-dd".to_owned());
-                        st.ui.dropdown_hi = c_idx;
-                    }
-                },
-                |st: &mut AppHostState, hi, _tx: &mut Tx| st.ui.dropdown_hi = hi,
-                |st: &mut AppHostState, idx, tx: &mut Tx| {
-                    st.ui.open_dropdown_id = None;
-                    let next = if idx == 0 {
-                        None
-                    } else {
-                        COUNTRIES.get(idx).map(|&s| s.to_owned())
-                    };
-                    st.dispatch_action(AppAction::SetBrowseCountry(next), tx);
-                },
-                |st: &mut AppHostState, _tx: &mut Tx| st.ui.open_dropdown_id = None,
-            ));
+            drawer_row = drawer_row.child(country_dropdown(s, skin, ctx, dd_w(155.0)));
         }
         drawer_row = drawer_row.child(licensed_sw).child(min_score_slider);
 

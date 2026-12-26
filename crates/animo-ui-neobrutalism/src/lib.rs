@@ -33,6 +33,33 @@ const SYSTEM_CJK_FONT_CANDIDATES: &[&str] = &[
     "C:\\Windows\\Fonts\\msgothic.ttc",
 ];
 
+const MAX_CJK_FONT_BYTES: u64 = 64 * 1024 * 1024;
+
+fn is_valid_font_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4
+        && (bytes.starts_with(b"\x00\x01\x00\x00")
+            || bytes.starts_with(b"OTTO")
+            || bytes.starts_with(b"ttcf")
+            || bytes.starts_with(b"true"))
+}
+
+fn read_validated_font(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CJK_FONT_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(16 * 1024 * 1024));
+    file.take(MAX_CJK_FONT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_CJK_FONT_BYTES || !is_valid_font_magic(&bytes) {
+        return None;
+    }
+    Some(bytes)
+}
+
 /// Loads an optional CJK fallback font once (checking `ANIMO_CJK_FONT`, then well-known system
 /// Noto Sans CJK / Unifont paths) so Japanese, Korean, and Chinese titles render real glyphs even
 /// under `RUNE_SYSTEM_FONTS=off` / headless `--snap`.
@@ -46,9 +73,7 @@ pub fn cjk_fallback_fonts() -> &'static [&'static [u8]] {
             .map(std::path::PathBuf::from)
             .chain(SYSTEM_CJK_FONT_CANDIDATES.iter().map(std::path::PathBuf::from));
         for path in candidates {
-            if let Ok(bytes) = std::fs::read(&path)
-                && !bytes.is_empty()
-            {
+            if let Some(bytes) = read_validated_font(&path) {
                 let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
                 loaded.push(leaked);
                 break;
@@ -251,8 +276,6 @@ pub fn run() {
                     if let Some(saved_lists) = &host.core.settings.custom_lists {
                         host.core.custom_lists = saved_lists.clone();
                     }
-                    host.ui.client_id_edit =
-                        rune::TextEdit::new(&host.core.settings.anilist_client_id);
                 }
                 // Non-blocking off-UI cache restore, poster LRU sweep, & session restore (skip during `--snap`).
                 let is_snap = std::env::args().any(|a| a.starts_with("--snap"));
@@ -260,9 +283,14 @@ pub fn run() {
                     let _ = rune::task::spawn("animo-poster-sweep", || {
                         if let Some(store) = animo_core::LocalStore::open_cache_default() {
                             let _ = store.sweep_poster_cache();
+                            let _ = store.sweep_metadata_caches();
                         }
                     });
                     let sender_cache = host.ui.bg.clone();
+                    let cache_epoch = host
+                        .ui
+                        .cache_epoch
+                        .load(std::sync::atomic::Ordering::Relaxed);
                     let _ = rune::task::spawn("animo-load-cached-lists", move || {
                         let Some(store) = animo_core::LocalStore::open_cache_default() else {
                             return;
@@ -273,6 +301,7 @@ pub fn run() {
                             {
                                 let _ = fetched_at;
                                 sender_cache.send(shell::BgEvent::ListSynced {
+                                    epoch: cache_epoch,
                                     media_type: mt,
                                     items,
                                     custom_list_names,
@@ -286,6 +315,10 @@ pub fn run() {
                 if !is_snap && !host.core.settings.offline_read_only {
                     let sender = host.ui.bg.clone();
                     let token_cache = host.ui.token_cache.clone();
+                    let cred_lock = host.ui.cred_lock.clone();
+                    let session_epoch_ref = host.ui.session_epoch.clone();
+                    let session_epoch =
+                        session_epoch_ref.load(std::sync::atomic::Ordering::Acquire);
                     let _ = rune::task::spawn("animo-restore-session", move || {
                         let creds = rune::credentials::Credentials::system();
                         let Ok(Some(cred)) = creds.read_account(
@@ -295,10 +328,16 @@ pub fn run() {
                             return;
                         };
                         let Ok(secret) = animo_core::SecretToken::from_secret_bytes(cred.secret()) else {
-                            let _ = creds.delete_account(
-                                animo_core::CREDENTIAL_SERVICE,
-                                animo_core::CREDENTIAL_ACCOUNT,
-                            );
+                            let _cred_guard =
+                                cred_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if session_epoch_ref.load(std::sync::atomic::Ordering::Acquire)
+                                == session_epoch
+                            {
+                                let _ = creds.delete_account(
+                                    animo_core::CREDENTIAL_SERVICE,
+                                    animo_core::CREDENTIAL_ACCOUNT,
+                                );
+                            }
                             return;
                         };
                         let mut client = animo_core::AniListClient::new(Some(
@@ -307,10 +346,19 @@ pub fn run() {
                         client.set_bearer_token(Some(secret.clone()));
                         match client.fetch_viewer(false) {
                             Ok(viewer) => {
+                                let _cred_guard =
+                                cred_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                if session_epoch_ref.load(std::sync::atomic::Ordering::Acquire)
+                                    != session_epoch
+                                {
+                                    return;
+                                }
                                 if let Ok(mut guard) = token_cache.lock() {
                                     *guard = Some(secret);
                                 }
+                                drop(_cred_guard);
                                 sender.send(shell::BgEvent::AuthVerified {
+                                    session_epoch,
                                     username: viewer.name,
                                     viewer_id: viewer.id,
                                     avatar_url: viewer.avatar_url,
@@ -318,6 +366,13 @@ pub fn run() {
                                 });
                             }
                             Err(animo_core::ApiError::Unauthorized) => {
+                                let _cred_guard =
+                                cred_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                if session_epoch_ref.load(std::sync::atomic::Ordering::Acquire)
+                                    != session_epoch
+                                {
+                                    return;
+                                }
                                 if let Ok(mut guard) = token_cache.lock() {
                                     *guard = None;
                                 }
@@ -325,12 +380,21 @@ pub fn run() {
                                     animo_core::CREDENTIAL_SERVICE,
                                     animo_core::CREDENTIAL_ACCOUNT,
                                 );
-                                sender.send(shell::BgEvent::AuthFailed(
-                                    "Saved AniList session expired. Please sign in again."
+                                drop(_cred_guard);
+                                sender.send(shell::BgEvent::AuthFailed {
+                                    session_epoch,
+                                    message: "Saved AniList session expired. Please sign in again."
                                         .to_owned(),
-                                ));
+                                });
                             }
                             Err(_) => {
+                                let _cred_guard =
+                                cred_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                if session_epoch_ref.load(std::sync::atomic::Ordering::Acquire)
+                                    != session_epoch
+                                {
+                                    return;
+                                }
                                 // Still cache the token locally so retries avoid hitting D-Bus.
                                 if let Ok(mut guard) = token_cache.lock() {
                                     *guard = Some(secret);

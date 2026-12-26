@@ -8,7 +8,7 @@ use neo_brutalism_rune::{
 use rune::{El, Tx, col, el, row, text};
 
 /// Renders a paired Character ⇄ Voice Actor card (or solo Character card if `va_name` is `None`).
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn cast_pair_card<S: 'static>(
     skin: &dyn Skin,
     ctx: ThemeContext,
@@ -110,7 +110,7 @@ pub fn cast_pair_card<S: 'static>(
         .clip_x();
 
         r = r
-            .child(el().w(1.5).h(36.0).fill(c.border_subtle))
+            .child(el().w(skin.border_widths().thin).h(36.0).fill(c.border_subtle))
             .child(right_btn);
     }
 

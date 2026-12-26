@@ -104,9 +104,9 @@ pub fn schedule_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: B
 
     let slots: Vec<(&animo_core::ScheduleSlot, &animo_core::Media)> = s
         .core
-        .filtered_schedule()
+        .filtered_schedule_with_media()
         .into_iter()
-        .filter_map(|slot| Some((slot, s.core.find_media(slot.media_id)?)))
+        .filter_map(|(slot, media)| Some((slot, media?)))
         .collect();
     let body = if slots.is_empty() {
         if s.core.schedule_my_list_only {

@@ -21,7 +21,7 @@ use rune::{El, GridTrack, Image, Shape, SurfaceFit, Tx, col, el, row, text};
 use crate::shell::AppHostState;
 use crate::theme::SHORT_LANDSCAPE_MAX_H_DP;
 
-/// Action footer mode for [`poster_card`].
+/// Action footer mode for [`poster_card_sized_with_cover`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PosterCardMode {
     List,
@@ -173,7 +173,7 @@ pub fn framed_poster_artwork(
     )
 }
 
-/// Renders the live cover image (`SurfaceFit::Fill`) or geometric placeholder without an outer
+/// Renders the live cover image (`SurfaceFit::Fit`) or geometric placeholder without an outer
 /// border so enclosing `media_frame` / `lightbox_with_return` containers own the single border.
 pub fn poster_artwork_borderless(
     skin: &dyn Skin,
@@ -183,92 +183,17 @@ pub fn poster_artwork_borderless(
     height_dp: f32,
     cover: Option<&Image>,
 ) -> El {
-    let c = skin.colors();
-    let t = skin.typography();
-    if let Some(img) = cover
-        && img.size().is_some()
-    {
-        return el()
-            .w(width_dp)
-            .h(height_dp)
-            .fill(c.surface_subtle)
-            .child(
-                el().absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .pixels_fit(img.pixels(), SurfaceFit::Fill),
-            );
-    }
-    let (bg, fg_accent) = match media.poster_accent_idx % 4 {
-        0 => (c.accent_primary, c.text_on_accent),
-        1 => (c.accent_secondary, c.text_on_accent),
-        2 => (c.accent_pop, c.text_on_accent),
-        _ => (c.surface_subtle, c.text_primary),
-    };
-
-    let motif = Shape::new()
-        .fill(
-            vec![[12.0, 22.0], [88.0, 22.0], [88.0, 34.0], [12.0, 34.0]],
-            fg_accent.alpha(0.18),
-        )
-        .fill(
-            vec![[12.0, 102.0], [64.0, 50.0], [88.0, 102.0]],
-            fg_accent.alpha(0.22),
-        )
-        .stroke(
-            vec![[12.0, 114.0], [88.0, 114.0]],
-            3.0,
-            fg_accent.alpha(0.32),
-        )
-        .view_box(100.0, 150.0);
-
-    el().w(width_dp)
-        .h(height_dp)
-        .fill(bg)
-        .child(el().absolute(0.0, 0.0).w_full().h_full().shape(motif))
-        .child(
-            col()
-                .w_full()
-                .h_full()
-                .padding(10.0)
-                .justify_end()
-                .child(
-                    text(&media.poster_code)
-                        .single_line()
-                        .font(t.mono_md.to_text_style())
-                        .color(fg_accent),
-                ),
-        )
+    poster_artwork_borderless_full_w(skin, media, height_dp, cover).w(width_dp)
 }
 
-/// Deterministic Neo-Brutalist geometric poster placeholder (zero corner badges, zero ratings).
-pub fn poster_artwork(
+fn poster_artwork_borderless_full_w(
     skin: &dyn Skin,
-    ctx: ThemeContext,
-    media: &Media,
-    height_dp: f32,
-) -> El {
-    poster_artwork_with_cover(skin, ctx, media, height_dp, None)
-}
-
-/// Renders the live AniList cover image via Rune's native GPU `Image` (`SurfaceFit::Fill`) once
-/// decoded, falling back smoothly to the geometric placeholder while loading or offline.
-pub fn poster_artwork_with_cover(
-    skin: &dyn Skin,
-    ctx: ThemeContext,
     media: &Media,
     height_dp: f32,
     cover: Option<&Image>,
 ) -> El {
     let c = skin.colors();
     let t = skin.typography();
-    let b = skin.border_widths();
-    let border_overlay = apply_inset_border(
-        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert(),
-        b.strong,
-        c.border_strong,
-        ctx.scale_factor,
-    );
     if let Some(img) = cover
         && img.size().is_some()
     {
@@ -280,9 +205,8 @@ pub fn poster_artwork_with_cover(
                 el().absolute(0.0, 0.0)
                     .w_full()
                     .h_full()
-                    .pixels_fit(img.pixels(), SurfaceFit::Fill),
-            )
-            .child(border_overlay);
+                    .pixels_fit(img.pixels(), SurfaceFit::Fit),
+            );
     }
     let (bg, fg_accent) = match media.poster_accent_idx % 4 {
         0 => (c.accent_primary, c.text_on_accent),
@@ -324,32 +248,6 @@ pub fn poster_artwork_with_cover(
                         .color(fg_accent),
                 ),
         )
-        .child(border_overlay)
-}
-
-/// Renders one Title-First 4-row Neo-Brutalist poster card with default 2:3 art height.
-pub fn poster_card(
-    skin: &dyn Skin,
-    ctx: ThemeContext,
-    media: &Media,
-    title_lang: TitleLang,
-    mode: PosterCardMode,
-) -> El {
-    let sp = skin.spacing();
-    poster_card_sized(skin, ctx, media, title_lang, mode, 240.0, sp.s3)
-}
-
-/// Renders one Title-First 4-row Neo-Brutalist poster card with explicit art height & padding.
-pub fn poster_card_sized(
-    skin: &dyn Skin,
-    ctx: ThemeContext,
-    media: &Media,
-    title_lang: TitleLang,
-    mode: PosterCardMode,
-    art_height_dp: f32,
-    card_pad_dp: f32,
-) -> El {
-    poster_card_sized_with_cover(skin, ctx, media, title_lang, mode, art_height_dp, card_pad_dp, None)
 }
 
 /// Renders one Title-First 4-row Neo-Brutalist poster card with optional live cover image.
@@ -387,12 +285,17 @@ pub fn poster_card_sized_with_cover(
                 .polarity(ShadowPolarity::Neutral),
             el().w_full()
                 .h(art_height_dp)
-                .child(poster_artwork_with_cover(
+                .child(poster_artwork_borderless_full_w(
                     skin,
-                    ctx,
                     media,
                     art_height_dp,
                     cover,
+                ))
+                .child(apply_inset_border(
+                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).inert(),
+                    skin.border_widths().strong,
+                    c.border_strong,
+                    ctx.scale_factor,
                 )),
             move |st: &mut AppHostState, tx: &mut Tx| {
                 let cur_y = st.ui.scroll.offset_y;

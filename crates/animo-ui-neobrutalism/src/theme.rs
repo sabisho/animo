@@ -1,10 +1,11 @@
 //! Adapters mapping `animo-core` domain enums to `neo_brutalism_rune` tokens and shell metrics.
 
+use animo_core::helpers::SynopsisParagraph;
 use animo_core::{DensityChoice, FocusSlot, NoticeTone, SimpleDate, ThemeChoice};
 use neo_brutalism_rune::{
     Breakpoint, CalendarDate, Density, NeoBrutalismTheme, Skin, ThemeContext, ThemeMode, ToastTone,
 };
-use rune::{El, el, text};
+use rune::{El, Span, col, el, text};
 
 /// Maximum inner content width (`dp`) centered inside the scroll viewport on ultra-wide displays.
 pub const MAX_CONTENT_WIDTH_DP: f32 = 1360.0;
@@ -66,15 +67,30 @@ pub fn to_toast_tone(tone: NoticeTone) -> ToastTone {
     }
 }
 
+/// Shared 11-step score presets (`0` = unrated, `10..=100`).
+pub const SCORE_PRESETS: [i32; 11] = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+
+/// Maps a normalized `0..=100` score to the closest index in [`SCORE_PRESETS`].
+/// Any positive score (`1..=100`) never maps to index `0` (`"—"` unrated).
+#[inline]
+pub fn score_preset_index(score: i32) -> usize {
+    if score <= 0 {
+        return 0;
+    }
+    SCORE_PRESETS[1..]
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, val)| (**val - score).abs())
+        .map_or(1, |(i, _)| i + 1)
+}
+
 /// Converts a core [`SimpleDate`] into a `neo_brutalism_rune::CalendarDate`.
-#[allow(dead_code)] // Used by Phase 2 DatePicker / Edit Entry modal.
 #[inline]
 pub fn to_calendar_date(date: SimpleDate) -> CalendarDate {
     CalendarDate::new(date.year, date.month, date.day)
 }
 
 /// Converts a `neo_brutalism_rune::CalendarDate` back into a core [`SimpleDate`].
-#[allow(dead_code)] // Used by Phase 2 DatePicker / Edit Entry modal.
 #[inline]
 pub fn from_calendar_date(date: CalendarDate) -> SimpleDate {
     SimpleDate::new(date.year, date.month, date.day)
@@ -87,6 +103,18 @@ pub fn focus_slot_key(slot: FocusSlot) -> String {
         FocusSlot::CatalogSearchTrigger => "topbar-search".to_owned(),
         FocusSlot::EditCard(id) => format!("edit-card-{id}"),
         FocusSlot::Custom(key) => key.to_owned(),
+    }
+}
+
+/// Returns a `'static` widget key when available (zero heap leaks) for `modal_with_return`.
+/// Dynamic per-card slots (`EditCard(id)`) return `None` and are restored by
+/// `AppEffect::RestoreFocus` via `tx.focus(...)`.
+#[inline]
+pub const fn static_focus_slot_key(slot: FocusSlot) -> Option<&'static str> {
+    match slot {
+        FocusSlot::CatalogSearchTrigger => Some("topbar-search"),
+        FocusSlot::EditCard(_) => None,
+        FocusSlot::Custom(key) => Some(key),
     }
 }
 
@@ -142,4 +170,55 @@ pub fn canvas_subtitle(skin: &dyn Skin, subtitle: impl AsRef<str>) -> El {
                 .font(t.body_sm.to_text_style())
                 .color(c.text_muted),
         )
+}
+
+/// Renders parsed [`SynopsisParagraph`] runs with bold/italic inline [`Span`] styling.
+pub fn render_rich_paragraphs(skin: &dyn Skin, paras: Vec<SynopsisParagraph>, fallback: &str) -> El {
+    let c = skin.colors();
+    let t = skin.typography();
+    let sp = skin.spacing();
+    if paras.is_empty() {
+        return text(fallback)
+            .font(t.body_sm.to_text_style())
+            .color(c.text_muted);
+    }
+    let mut out = col().w_full().gap(sp.s2);
+    for para in paras {
+        let mut el_p = text(&para.text)
+            .wrap()
+            .font(t.body_md.to_text_style())
+            .color(c.text_primary);
+        if !para.spans.is_empty() {
+            let mut spans = Vec::with_capacity(para.spans.len());
+            for s in para.spans {
+                let mut sp_style = Span::new(s.start, s.end);
+                if s.bold {
+                    sp_style = sp_style.bold();
+                }
+                if s.italic {
+                    sp_style = sp_style.italic();
+                }
+                spans.push(sp_style);
+            }
+            el_p = el_p.spans(spans);
+        }
+        out = out.child(el_p);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn score_preset_index_never_maps_positive_score_to_unrated() {
+        assert_eq!(score_preset_index(0), 0);
+        assert_eq!(score_preset_index(-10), 0);
+        assert_eq!(score_preset_index(1), 1);
+        assert_eq!(score_preset_index(5), 1);
+        assert_eq!(score_preset_index(10), 1);
+        assert_eq!(score_preset_index(85), 8);
+        assert_eq!(score_preset_index(100), 10);
+    }
 }
