@@ -538,11 +538,19 @@ impl AppState {
     /// Matches anime & manga titles for the dossier `Search AniList` overlay (never screen jumps).
     pub fn catalog_search_results(&self) -> Vec<&Media> {
         let lang = self.settings.title_lang;
-        self.media
-            .iter()
-            .filter(|m| self.catalog_search_type.is_none_or(|t| m.media_type == t))
-            .filter(|m| matches_media_query(m, &self.catalog_search_query, lang))
-            .collect()
+        let mut out: Vec<&Media> = Vec::new();
+        for m in self.media.iter().chain(self.browse_live_items.iter()) {
+            if !self.catalog_search_type.is_none_or(|t| m.media_type == t) {
+                continue;
+            }
+            if !matches_media_query(m, &self.catalog_search_query, lang) {
+                continue;
+            }
+            if !out.iter().any(|existing| existing.id == m.id) {
+                out.push(m);
+            }
+        }
+        out
     }
 
     /// Opens a core overlay and records which logical focus slot should receive focus on close.
@@ -945,5 +953,141 @@ mod tests {
         assert_eq!(s.browse_cache.len(), BROWSE_CACHE_MAX_ENTRIES);
         assert!(s.browse_cache.contains_key("k5"));
         assert!(!s.browse_cache.contains_key("k6"));
+    }
+
+    #[test]
+    fn live_browse_media_mutations_sync_across_caches_and_rollback() {
+        use crate::api::auth::AuthStatus;
+        use crate::api::mutations::{MutationResult, RemoteMutation};
+
+        let mut s = AppState {
+            auth_status: AuthStatus::SignedIn {
+                username: "tester".to_owned(),
+                viewer_id: 42,
+                avatar_url: None,
+            },
+            ..Default::default()
+        };
+        let mut live_item = s.media[0].clone();
+        live_item.id = 99_999;
+        live_item.list_entry = None;
+        live_item.is_favourite = false;
+        live_item.favourites = 100;
+
+        let ck = s.browse_cache_key(1);
+        s.browse_live_items = vec![live_item.clone()];
+        s.browse_live_active = true;
+        s.browse_cache_insert(ck.clone(), vec![live_item.clone()], PageInfo::default());
+        let mut det = MediaDetailData::default();
+        det.recommendations.push(live_item.clone());
+        s.detail_cache_insert(101, det);
+
+        // 1. AddToPlanning works on a live Browse title NOT in `state.media`
+        let fx = dispatch(&mut s, AppAction::AddToPlanning { media_id: 99_999 });
+        let save_mut = fx
+            .iter()
+            .find_map(|e| match e {
+                AppEffect::ExecuteMutation(m) => Some(m.clone()),
+                _ => None,
+            })
+            .expect("expected ExecuteMutation(SaveEntry)");
+        assert!(matches!(save_mut, RemoteMutation::SaveEntry { media_id: 99_999, .. }));
+        assert_eq!(
+            s.media.iter().find(|m| m.id == 99_999).unwrap().list_entry.as_ref().unwrap().status,
+            ListStatus::Planning
+        );
+        assert_eq!(
+            s.browse_live_items[0].list_entry.as_ref().unwrap().status,
+            ListStatus::Planning
+        );
+        assert_eq!(
+            s.browse_cache.get(&ck).unwrap().0[0].list_entry.as_ref().unwrap().status,
+            ListStatus::Planning
+        );
+        assert_eq!(
+            s.detail_cache.get(&101).unwrap().recommendations[0]
+                .list_entry
+                .as_ref()
+                .unwrap()
+                .status,
+            ListStatus::Planning
+        );
+
+        // 2. EntrySaved stamps entry id across all caches
+        dispatch(
+            &mut s,
+            AppAction::MutationSucceeded(MutationResult::EntrySaved {
+                media_id: 99_999,
+                entry_id: Some(777),
+                rate_limit: RateLimitState::default(),
+            }),
+        );
+        assert_eq!(
+            s.browse_live_items[0].list_entry.as_ref().unwrap().id,
+            Some(777)
+        );
+        assert_eq!(
+            s.browse_cache.get(&ck).unwrap().0[0].list_entry.as_ref().unwrap().id,
+            Some(777)
+        );
+
+        // 3. ToggleFavouriteMedia works and rolls back across caches
+        let fx_fav = dispatch(&mut s, AppAction::ToggleFavouriteMedia { media_id: 99_999 });
+        let fav_mut = fx_fav
+            .iter()
+            .find_map(|e| match e {
+                AppEffect::ExecuteMutation(m) => Some(m.clone()),
+                _ => None,
+            })
+            .expect("expected ToggleFavouriteMedia mutation");
+        assert!(s.browse_live_items[0].is_favourite);
+        assert_eq!(s.browse_live_items[0].favourites, 101);
+        dispatch(
+            &mut s,
+            AppAction::MutationFailed {
+                mutation: fav_mut,
+                message: "boom".to_owned(),
+                unauthorized: false,
+            },
+        );
+        assert!(!s.browse_live_items[0].is_favourite);
+        assert_eq!(s.browse_live_items[0].favourites, 100);
+
+        // 4. RemoveEntry clears list_entry across all caches
+        dispatch(&mut s, AppAction::RemoveEntry { media_id: 99_999 });
+        assert!(s.media.iter().find(|m| m.id == 99_999).unwrap().list_entry.is_none());
+        assert!(s.browse_live_items[0].list_entry.is_none());
+        assert!(s.browse_cache.get(&ck).unwrap().0[0].list_entry.is_none());
+        assert!(s.detail_cache.get(&101).unwrap().recommendations[0].list_entry.is_none());
+    }
+
+    #[test]
+    fn browse_min_score_jump_filters_and_adult_toggle_trigger_fetch() {
+        let mut s = AppState {
+            browse_page: 3,
+            ..Default::default()
+        };
+        s.nav.current = Route::Browse;
+
+        let fx_score = dispatch(&mut s, AppAction::SetBrowseMinScore(80));
+        assert_eq!(s.browse_page, 1);
+        assert!(fx_score.iter().any(|e| matches!(e, AppEffect::FetchBrowsePage { .. })));
+
+        s.browse_page = 2;
+        let fx_genre = dispatch(
+            &mut s,
+            AppAction::JumpToBrowseGenre {
+                media_type: MediaType::Anime,
+                genre: "Action".to_owned(),
+            },
+        );
+        assert_eq!(s.browse_page, 1);
+        assert!(fx_genre.iter().any(|e| matches!(e, AppEffect::FetchBrowsePage { .. })));
+
+        s.browse_page = 2;
+        let fx_adult = dispatch(&mut s, AppAction::ToggleShowAdultContent);
+        assert_eq!(s.browse_page, 1);
+        assert!(s.settings.show_adult_content);
+        assert!(fx_adult.iter().any(|e| matches!(e, AppEffect::FetchBrowsePage { .. })));
     }
 }

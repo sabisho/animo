@@ -728,6 +728,8 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
         }
         AppAction::SetBrowseMinScore(score) => {
             state.browse_filters.min_score = score.clamp(0, 90);
+            state.browse_page = 1;
+            queue_browse_fetch(state, &mut effects);
         }
         AppAction::ClearBrowseFilters => {
             state.browse_filters.clear();
@@ -773,7 +775,7 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
         }
         AppAction::ApplyMediaDetail {
             media_id,
-            data,
+            mut data,
             rate_limit,
         } => {
             state.rate_limit = rate_limit;
@@ -787,6 +789,16 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
                 && !data.tags.is_empty()
             {
                 m.tags = data.tags.clone();
+            }
+            for rel in &mut data.relations {
+                if let Some(lm) = state.media.iter().find(|m| m.id == rel.media.id) {
+                    rel.media.list_entry = lm.list_entry.clone();
+                }
+            }
+            for rec in &mut data.recommendations {
+                if let Some(lm) = state.media.iter().find(|m| m.id == rec.id) {
+                    rec.list_entry = lm.list_entry.clone();
+                }
             }
             state.detail_cache_insert(media_id, data);
         }
@@ -893,18 +905,23 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             let today = state.today;
             let settings = state.settings.clone();
             let lang = settings.title_lang;
-            if let Some(m) = state.media.iter_mut().find(|m| m.id == media_id) {
-                let prev = m.list_entry.clone();
-                let title = preferred_title(m, lang).to_owned();
-                let label = status_text(ListStatus::Planning, m.media_type);
-                let new_entry = create_entry_with_defaults(
-                    ListStatus::Planning,
-                    0,
-                    &settings,
-                    today,
-                    now,
-                );
-                m.list_entry = Some(new_entry.clone());
+            if let Some(idx) = ensure_media_in_library(state, media_id) {
+                let (prev, title, label, new_entry) = {
+                    let m = &mut state.media[idx];
+                    let prev = m.list_entry.clone();
+                    let title = preferred_title(m, lang).to_owned();
+                    let label = status_text(ListStatus::Planning, m.media_type);
+                    let new_entry = create_entry_with_defaults(
+                        ListStatus::Planning,
+                        0,
+                        &settings,
+                        today,
+                        now,
+                    );
+                    m.list_entry = Some(new_entry.clone());
+                    (prev, title, label, new_entry)
+                };
+                sync_entry_across_caches(state, media_id, Some(&new_entry));
                 let queued = queue_mutation(
                     state,
                     &mut effects,
@@ -932,17 +949,22 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             let today = state.today;
             let settings = state.settings.clone();
             let lang = settings.title_lang;
-            if let Some(m) = state.media.iter_mut().find(|m| m.id == media_id) {
-                let prev = m.list_entry.clone();
-                let title = preferred_title(m, lang).to_owned();
-                let max = total_of(m);
-                let mut entry = prev.clone().unwrap_or_else(|| {
-                    create_entry_with_defaults(ListStatus::Current, 0, &settings, today, now)
-                });
-                entry.status = ListStatus::Current;
-                normalize_auto_entry(&mut entry, max, &settings, today, now);
-                let label = status_text(entry.status, m.media_type);
-                m.list_entry = Some(entry.clone());
+            if let Some(idx) = ensure_media_in_library(state, media_id) {
+                let (prev, title, label, entry) = {
+                    let m = &mut state.media[idx];
+                    let prev = m.list_entry.clone();
+                    let title = preferred_title(m, lang).to_owned();
+                    let max = total_of(m);
+                    let mut entry = prev.clone().unwrap_or_else(|| {
+                        create_entry_with_defaults(ListStatus::Current, 0, &settings, today, now)
+                    });
+                    entry.status = ListStatus::Current;
+                    normalize_auto_entry(&mut entry, max, &settings, today, now);
+                    let label = status_text(entry.status, m.media_type);
+                    m.list_entry = Some(entry.clone());
+                    (prev, title, label, entry)
+                };
+                sync_entry_across_caches(state, media_id, Some(&entry));
                 if queue_mutation(
                     state,
                     &mut effects,
@@ -969,32 +991,44 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             let today = state.today;
             let settings = state.settings.clone();
             let lang = settings.title_lang;
-            if let Some(m) = state.media.iter_mut().find(|m| m.id == media_id) {
-                let prev = m.list_entry.clone();
-                let title = preferred_title(m, lang).to_owned();
-                let max = total_of(m);
-                let unit = unit_label(m.media_type);
-                let mut entry = prev.clone().unwrap_or_else(|| {
-                    create_entry_with_defaults(ListStatus::Current, 0, &settings, today, now)
-                });
-                let next_prog = match max {
-                    Some(limit) => (entry.progress + 1).min(limit),
-                    None => entry.progress + 1,
-                };
-                if next_prog == entry.progress && entry.status == ListStatus::Completed {
-                    return effects;
-                }
-                entry.progress = next_prog;
-                let auto_completed = normalize_auto_entry(&mut entry, max, &settings, today, now);
-                let msg = if auto_completed {
-                    format!("{title} marked Completed ({next_prog} {unit})")
-                } else {
-                    match max {
-                        Some(limit) => format!("{title} → {next_prog:02} / {limit:02} {unit}"),
-                        None => format!("{title} → {next_prog:02} {unit}"),
+            if let Some(idx) = ensure_media_in_library(state, media_id) {
+                let outcome = {
+                    let m = &mut state.media[idx];
+                    let prev = m.list_entry.clone();
+                    let title = preferred_title(m, lang).to_owned();
+                    let max = total_of(m);
+                    let unit = unit_label(m.media_type);
+                    let mut entry = prev.clone().unwrap_or_else(|| {
+                        create_entry_with_defaults(ListStatus::Current, 0, &settings, today, now)
+                    });
+                    let next_prog = match max {
+                        Some(limit) => (entry.progress + 1).min(limit),
+                        None => entry.progress + 1,
+                    };
+                    if next_prog == entry.progress && entry.status == ListStatus::Completed {
+                        None
+                    } else {
+                        entry.progress = next_prog;
+                        let auto_completed =
+                            normalize_auto_entry(&mut entry, max, &settings, today, now);
+                        let msg = if auto_completed {
+                            format!("{title} marked Completed ({next_prog} {unit})")
+                        } else {
+                            match max {
+                                Some(limit) => {
+                                    format!("{title} → {next_prog:02} / {limit:02} {unit}")
+                                }
+                                None => format!("{title} → {next_prog:02} {unit}"),
+                            }
+                        };
+                        m.list_entry = Some(entry.clone());
+                        Some((prev, auto_completed, msg, entry))
                     }
                 };
-                m.list_entry = Some(entry.clone());
+                let Some((prev, auto_completed, msg, entry)) = outcome else {
+                    return effects;
+                };
+                sync_entry_across_caches(state, media_id, Some(&entry));
                 if queue_mutation(
                     state,
                     &mut effects,
@@ -1005,7 +1039,11 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
                     },
                 ) {
                     state.push_toast(
-                        if auto_completed { "Completed" } else { "Progress Updated" },
+                        if auto_completed {
+                            "Completed"
+                        } else {
+                            "Progress Updated"
+                        },
                         msg,
                         NoticeTone::Success,
                         Some(UndoAction::RestoreEntry {
@@ -1019,35 +1057,45 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
         AppAction::DecrementProgress { media_id } => {
             let now = state.bump_clock();
             let lang = state.settings.title_lang;
-            if let Some(m) = state.media.iter_mut().find(|m| m.id == media_id)
-                && let Some(prev) = m.list_entry.clone()
-                && prev.progress > 0
-            {
-                let mut next = prev.clone();
-                next.progress -= 1;
-                next.updated_at = now;
-                let title = preferred_title(m, lang).to_owned();
-                let unit = unit_label(m.media_type);
-                let msg = format!("{title} → {:02} {unit}", next.progress);
-                m.list_entry = Some(next.clone());
-                if queue_mutation(
-                    state,
-                    &mut effects,
-                    crate::api::mutations::RemoteMutation::SaveEntry {
-                        media_id,
-                        entry: next,
-                        rollback: Some(prev.clone()),
-                    },
-                ) {
-                    state.push_toast(
-                        "Progress Updated",
-                        msg,
-                        NoticeTone::Success,
-                        Some(UndoAction::RestoreEntry {
+            if let Some(idx) = ensure_media_in_library(state, media_id) {
+                let outcome = {
+                    let m = &mut state.media[idx];
+                    if let Some(prev) = m.list_entry.clone()
+                        && prev.progress > 0
+                    {
+                        let mut next = prev.clone();
+                        next.progress -= 1;
+                        next.updated_at = now;
+                        let title = preferred_title(m, lang).to_owned();
+                        let unit = unit_label(m.media_type);
+                        let msg = format!("{title} → {:02} {unit}", next.progress);
+                        m.list_entry = Some(next.clone());
+                        Some((prev, next, msg))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((prev, next, msg)) = outcome {
+                    sync_entry_across_caches(state, media_id, Some(&next));
+                    if queue_mutation(
+                        state,
+                        &mut effects,
+                        crate::api::mutations::RemoteMutation::SaveEntry {
                             media_id,
-                            previous: Some(prev),
-                        }),
-                    );
+                            entry: next,
+                            rollback: Some(prev.clone()),
+                        },
+                    ) {
+                        state.push_toast(
+                            "Progress Updated",
+                            msg,
+                            NoticeTone::Success,
+                            Some(UndoAction::RestoreEntry {
+                                media_id,
+                                previous: Some(prev),
+                            }),
+                        );
+                    }
                 }
             }
         }
@@ -1056,16 +1104,21 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             let today = state.today;
             let settings = state.settings.clone();
             let lang = settings.title_lang;
-            if let Some(m) = state.media.iter_mut().find(|m| m.id == media_id) {
-                let prev = m.list_entry.clone();
-                let title = preferred_title(m, lang).to_owned();
-                let max = total_of(m);
-                let mut entry = prev.clone().unwrap_or_else(|| {
-                    create_entry_with_defaults(ListStatus::Completed, 0, &settings, today, now)
-                });
-                entry.status = ListStatus::Completed;
-                normalize_auto_entry(&mut entry, max, &settings, today, now);
-                m.list_entry = Some(entry.clone());
+            if let Some(idx) = ensure_media_in_library(state, media_id) {
+                let (prev, title, entry) = {
+                    let m = &mut state.media[idx];
+                    let prev = m.list_entry.clone();
+                    let title = preferred_title(m, lang).to_owned();
+                    let max = total_of(m);
+                    let mut entry = prev.clone().unwrap_or_else(|| {
+                        create_entry_with_defaults(ListStatus::Completed, 0, &settings, today, now)
+                    });
+                    entry.status = ListStatus::Completed;
+                    normalize_auto_entry(&mut entry, max, &settings, today, now);
+                    m.list_entry = Some(entry.clone());
+                    (prev, title, entry)
+                };
+                sync_entry_across_caches(state, media_id, Some(&entry));
                 if queue_mutation(
                     state,
                     &mut effects,
@@ -1092,17 +1145,22 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             let today = state.today;
             let settings = state.settings.clone();
             let lang = settings.title_lang;
-            if let Some(m) = state.media.iter_mut().find(|m| m.id == media_id) {
-                let prev = m.list_entry.clone();
-                let title = preferred_title(m, lang).to_owned();
-                let max = total_of(m);
-                let mut entry = prev.clone().unwrap_or_else(|| {
-                    create_entry_with_defaults(status, 0, &settings, today, now)
-                });
-                entry.status = status;
-                normalize_auto_entry(&mut entry, max, &settings, today, now);
-                let label = status_text(entry.status, m.media_type);
-                m.list_entry = Some(entry.clone());
+            if let Some(idx) = ensure_media_in_library(state, media_id) {
+                let (prev, title, label, entry) = {
+                    let m = &mut state.media[idx];
+                    let prev = m.list_entry.clone();
+                    let title = preferred_title(m, lang).to_owned();
+                    let max = total_of(m);
+                    let mut entry = prev.clone().unwrap_or_else(|| {
+                        create_entry_with_defaults(status, 0, &settings, today, now)
+                    });
+                    entry.status = status;
+                    normalize_auto_entry(&mut entry, max, &settings, today, now);
+                    let label = status_text(entry.status, m.media_type);
+                    m.list_entry = Some(entry.clone());
+                    (prev, title, label, entry)
+                };
+                sync_entry_across_caches(state, media_id, Some(&entry));
                 if queue_mutation(
                     state,
                     &mut effects,
@@ -1129,15 +1187,20 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             let today = state.today;
             let settings = state.settings.clone();
             let lang = settings.title_lang;
-            if let Some(m) = state.media.iter_mut().find(|m| m.id == media_id) {
-                let prev = m.list_entry.clone();
-                let title = preferred_title(m, lang).to_owned();
-                let mut entry = prev.clone().unwrap_or_else(|| {
-                    create_entry_with_defaults(ListStatus::Current, 0, &settings, today, now)
-                });
-                entry.score = score.clamp(0, 100);
-                entry.updated_at = now;
-                m.list_entry = Some(entry.clone());
+            if let Some(idx) = ensure_media_in_library(state, media_id) {
+                let (prev, title, entry) = {
+                    let m = &mut state.media[idx];
+                    let prev = m.list_entry.clone();
+                    let title = preferred_title(m, lang).to_owned();
+                    let mut entry = prev.clone().unwrap_or_else(|| {
+                        create_entry_with_defaults(ListStatus::Current, 0, &settings, today, now)
+                    });
+                    entry.score = score.clamp(0, 100);
+                    entry.updated_at = now;
+                    m.list_entry = Some(entry.clone());
+                    (prev, title, entry)
+                };
+                sync_entry_across_caches(state, media_id, Some(&entry));
                 if queue_mutation(
                     state,
                     &mut effects,
@@ -1160,16 +1223,27 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             }
         }
         AppAction::ToggleFavouriteMedia { media_id } => {
-            if let Some(m) = state.media.iter_mut().find(|m| m.id == media_id) {
-                let rollback_fav = m.is_favourite;
-                let rollback_count = m.favourites;
-                let media_type = m.media_type;
-                m.is_favourite = !m.is_favourite;
-                m.favourites = if m.is_favourite {
-                    m.favourites.saturating_add(1)
-                } else {
-                    m.favourites.saturating_sub(1)
+            if let Some(idx) = ensure_media_in_library(state, media_id) {
+                let (rollback_fav, rollback_count, media_type, next_fav, next_count) = {
+                    let m = &mut state.media[idx];
+                    let rollback_fav = m.is_favourite;
+                    let rollback_count = m.favourites;
+                    let media_type = m.media_type;
+                    m.is_favourite = !m.is_favourite;
+                    m.favourites = if m.is_favourite {
+                        m.favourites.saturating_add(1)
+                    } else {
+                        m.favourites.saturating_sub(1)
+                    };
+                    (
+                        rollback_fav,
+                        rollback_count,
+                        media_type,
+                        m.is_favourite,
+                        m.favourites,
+                    )
                 };
+                sync_favourite_media_across_caches(state, media_id, next_fav, next_count);
                 queue_mutation(
                     state,
                     &mut effects,
@@ -1322,8 +1396,10 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             state.browse_media_type = media_type;
             state.browse_filters.clear();
             state.browse_filters.genres = vec![genre];
+            state.browse_page = 1;
             let target_y = state.nav.navigate_top_level(Route::Browse, 0.0);
             effects.push(AppEffect::ScrollToY(target_y));
+            queue_browse_fetch(state, &mut effects);
         }
         AppAction::JumpToBrowseCountry {
             media_type,
@@ -1332,15 +1408,19 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             state.browse_media_type = media_type;
             state.browse_filters.clear();
             state.browse_filters.country = Some(country);
+            state.browse_page = 1;
             let target_y = state.nav.navigate_top_level(Route::Browse, 0.0);
             effects.push(AppEffect::ScrollToY(target_y));
+            queue_browse_fetch(state, &mut effects);
         }
         AppAction::JumpToBrowseSource { media_type, source } => {
             state.browse_media_type = media_type;
             state.browse_filters.clear();
             state.browse_filters.source = Some(source);
+            state.browse_page = 1;
             let target_y = state.nav.navigate_top_level(Route::Browse, 0.0);
             effects.push(AppEffect::ScrollToY(target_y));
+            queue_browse_fetch(state, &mut effects);
         }
         AppAction::OpenEditEntry {
             media_id,
@@ -1390,28 +1470,33 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             let today = state.today;
             let settings = state.settings.clone();
             let lang = settings.title_lang;
-            if let Some(m) = state.media.iter_mut().find(|m| m.id == draft.media_id) {
-                let prev = m.list_entry.clone();
-                let title = preferred_title(m, lang).to_owned();
-                let max = total_of(m);
-                let mut entry = MediaListEntry {
-                    id: prev.as_ref().and_then(|e| e.id),
-                    status: draft.status,
-                    progress: draft.progress.max(0),
-                    progress_volumes: draft.progress_volumes.max(0),
-                    score: draft.score.clamp(0, 100),
-                    repeat: draft.repeat.max(0),
-                    private: draft.private,
-                    started_at: draft.started_at,
-                    completed_at: draft.completed_at,
-                    updated_at: now,
-                    notes: draft.notes,
+            if let Some(idx) = ensure_media_in_library(state, draft.media_id) {
+                let (prev, title, entry) = {
+                    let m = &mut state.media[idx];
+                    let prev = m.list_entry.clone();
+                    let title = preferred_title(m, lang).to_owned();
+                    let max = total_of(m);
+                    let mut entry = MediaListEntry {
+                        id: prev.as_ref().and_then(|e| e.id),
+                        status: draft.status,
+                        progress: draft.progress.max(0),
+                        progress_volumes: draft.progress_volumes.max(0),
+                        score: draft.score.clamp(0, 100),
+                        repeat: draft.repeat.max(0),
+                        private: draft.private,
+                        started_at: draft.started_at,
+                        completed_at: draft.completed_at,
+                        updated_at: now,
+                        notes: draft.notes,
+                    };
+                    if let Some(limit) = max {
+                        entry.progress = entry.progress.min(limit);
+                    }
+                    normalize_auto_entry(&mut entry, max, &settings, today, now);
+                    m.list_entry = Some(entry.clone());
+                    (prev, title, entry)
                 };
-                if let Some(limit) = max {
-                    entry.progress = entry.progress.min(limit);
-                }
-                normalize_auto_entry(&mut entry, max, &settings, today, now);
-                m.list_entry = Some(entry.clone());
+                sync_entry_across_caches(state, draft.media_id, Some(&entry));
                 if queue_mutation(
                     state,
                     &mut effects,
@@ -1438,10 +1523,15 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
         }
         AppAction::RemoveEntry { media_id } => {
             let lang = state.settings.title_lang;
-            if let Some(m) = state.media.iter_mut().find(|m| m.id == media_id) {
-                let prev = m.list_entry.take();
-                if let Some(ref prev_entry) = prev {
+            if let Some(idx) = ensure_media_in_library(state, media_id) {
+                let (prev, title) = {
+                    let m = &mut state.media[idx];
+                    let prev = m.list_entry.take();
                     let title = preferred_title(m, lang).to_owned();
+                    (prev, title)
+                };
+                if let Some(ref prev_entry) = prev {
+                    sync_entry_across_caches(state, media_id, None);
                     let ok = if let Some(entry_id) = prev_entry.id {
                         queue_mutation(
                             state,
@@ -1626,7 +1716,14 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
         }
         AppAction::ToggleShowAdultContent => {
             state.settings.show_adult_content = !state.settings.show_adult_content;
+            state.browse_cache.clear();
+            state.browse_cache_order.clear();
+            state.browse_live_active = false;
+            state.browse_page = 1;
             effects.push(AppEffect::PersistSettings);
+            if state.nav.current == Route::Browse {
+                queue_browse_fetch(state, &mut effects);
+            }
         }
         AppAction::ResetSettingsDefaults => {
             state.settings = Settings::default();
@@ -1796,11 +1893,15 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             // Replace entries for the synced media type while keeping other cached types intact.
             state.media.retain(|m| m.media_type != media_type);
             state.media.extend(items);
-            // Also mirror `list_entry` status onto any visible live Browse card.
-            for bm in &mut state.browse_live_items {
-                if let Some(lm) = state.media.iter().find(|m| m.id == bm.id) {
-                    bm.list_entry = lm.list_entry.clone();
-                }
+            // Mirror `list_entry` status across Browse and cached dossiers.
+            let synced_entries: Vec<(i32, Option<MediaListEntry>)> = state
+                .media
+                .iter()
+                .filter(|m| m.media_type == media_type)
+                .map(|m| (m.id, m.list_entry.clone()))
+                .collect();
+            for (mid, entry) in synced_entries {
+                sync_entry_across_caches(state, mid, entry.as_ref());
             }
             for name in &custom_list_names {
                 if !state
@@ -1870,17 +1971,7 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
                 } => {
                     state.rate_limit = rate_limit;
                     if let Some(eid) = entry_id {
-                        if let Some(m) = state.media.iter_mut().find(|m| m.id == media_id)
-                            && let Some(e) = &mut m.list_entry
-                        {
-                            e.id = Some(eid);
-                        }
-                        if let Some(bm) =
-                            state.browse_live_items.iter_mut().find(|m| m.id == media_id)
-                            && let Some(e) = &mut bm.list_entry
-                        {
-                            e.id = Some(eid);
-                        }
+                        sync_entry_id_across_caches(state, media_id, eid);
                     }
                     if let Some(mt) = state.find_media(media_id).map(|m| m.media_type) {
                         let items: Vec<crate::model::Media> = state
@@ -2000,9 +2091,10 @@ pub fn dispatch(state: &mut AppState, action: AppAction) -> Vec<AppEffect> {
             if let Some(undo) = state.take_toast_undo(id) {
                 match undo {
                     UndoAction::RestoreEntry { media_id, previous } => {
-                        if let Some(media) = state.media.iter_mut().find(|m| m.id == media_id) {
-                            let current = media.list_entry.take();
-                            media.list_entry = previous.clone();
+                        if let Some(idx) = ensure_media_in_library(state, media_id) {
+                            let current = state.media[idx].list_entry.take();
+                            state.media[idx].list_entry = previous.clone();
+                            sync_entry_across_caches(state, media_id, previous.as_ref());
                             match (previous, current) {
                                 (Some(prev_entry), rollback) => {
                                     queue_mutation(
@@ -2070,6 +2162,96 @@ fn queue_mutation(
     true
 }
 
+fn ensure_media_in_library(state: &mut AppState, media_id: i32) -> Option<usize> {
+    if let Some(idx) = state.media.iter().position(|m| m.id == media_id) {
+        return Some(idx);
+    }
+    let found = state.find_media(media_id)?.clone();
+    let idx = state.media.len();
+    state.media.push(found);
+    Some(idx)
+}
+
+fn for_each_media_copy(state: &mut AppState, media_id: i32, mut f: impl FnMut(&mut crate::model::Media)) {
+    for m in state.media.iter_mut().filter(|m| m.id == media_id) {
+        f(m);
+    }
+    for m in state.browse_live_items.iter_mut().filter(|m| m.id == media_id) {
+        f(m);
+    }
+    for (items, _) in state.browse_cache.values_mut() {
+        for m in items.iter_mut().filter(|m| m.id == media_id) {
+            f(m);
+        }
+    }
+    for d in state.detail_cache.values_mut() {
+        for rel in &mut d.relations {
+            if rel.media.id == media_id {
+                f(&mut rel.media);
+            }
+        }
+        for rec in &mut d.recommendations {
+            if rec.id == media_id {
+                f(rec);
+            }
+        }
+    }
+    for ch in state.character_cache.values_mut() {
+        for app in &mut ch.appearances {
+            if app.media.id == media_id {
+                f(&mut app.media);
+            }
+        }
+    }
+    for st in state.staff_cache.values_mut() {
+        for vc in &mut st.voiced_characters {
+            if vc.media.id == media_id {
+                f(&mut vc.media);
+            }
+        }
+        for pc in &mut st.production_credits {
+            if pc.media.id == media_id {
+                f(&mut pc.media);
+            }
+        }
+    }
+    for st in state.studio_cache.values_mut() {
+        for m in st.media.iter_mut().filter(|m| m.id == media_id) {
+            f(m);
+        }
+    }
+}
+
+fn sync_entry_across_caches(
+    state: &mut AppState,
+    media_id: i32,
+    entry: Option<&MediaListEntry>,
+) {
+    for_each_media_copy(state, media_id, |m| {
+        m.list_entry = entry.cloned();
+    });
+}
+
+fn sync_entry_id_across_caches(state: &mut AppState, media_id: i32, entry_id: i32) {
+    for_each_media_copy(state, media_id, |m| {
+        if let Some(e) = &mut m.list_entry {
+            e.id = Some(entry_id);
+        }
+    });
+}
+
+fn sync_favourite_media_across_caches(
+    state: &mut AppState,
+    media_id: i32,
+    is_favourite: bool,
+    favourites: i32,
+) {
+    for_each_media_copy(state, media_id, |m| {
+        m.is_favourite = is_favourite;
+        m.favourites = favourites;
+    });
+}
+
 fn rollback_mutation(state: &mut AppState, mutation: &crate::api::mutations::RemoteMutation) {
     use crate::api::mutations::RemoteMutation;
     match mutation {
@@ -2078,24 +2260,14 @@ fn rollback_mutation(state: &mut AppState, mutation: &crate::api::mutations::Rem
             rollback,
             ..
         } => {
-            if let Some(m) = state.media.iter_mut().find(|m| m.id == *media_id) {
-                m.list_entry = rollback.clone();
-            }
-            if let Some(bm) = state.browse_live_items.iter_mut().find(|m| m.id == *media_id) {
-                bm.list_entry = rollback.clone();
-            }
+            sync_entry_across_caches(state, *media_id, rollback.as_ref());
         }
         RemoteMutation::DeleteEntry {
             media_id,
             rollback,
             ..
         } => {
-            if let Some(m) = state.media.iter_mut().find(|m| m.id == *media_id) {
-                m.list_entry = Some(rollback.clone());
-            }
-            if let Some(bm) = state.browse_live_items.iter_mut().find(|m| m.id == *media_id) {
-                bm.list_entry = Some(rollback.clone());
-            }
+            sync_entry_across_caches(state, *media_id, Some(rollback));
         }
         RemoteMutation::ToggleFavouriteMedia {
             media_id,
@@ -2103,10 +2275,7 @@ fn rollback_mutation(state: &mut AppState, mutation: &crate::api::mutations::Rem
             rollback_count,
             ..
         } => {
-            if let Some(m) = state.media.iter_mut().find(|m| m.id == *media_id) {
-                m.is_favourite = *rollback_fav;
-                m.favourites = *rollback_count;
-            }
+            sync_favourite_media_across_caches(state, *media_id, *rollback_fav, *rollback_count);
         }
         RemoteMutation::ToggleFavouriteCharacter {
             id,
@@ -2116,6 +2285,10 @@ fn rollback_mutation(state: &mut AppState, mutation: &crate::api::mutations::Rem
             if let Some(ch) = state.characters.iter_mut().find(|c| c.id == *id) {
                 ch.is_favourite = *rollback_fav;
                 ch.favourites = *rollback_count;
+            }
+            if let Some(live) = state.character_cache.get_mut(id) {
+                live.is_favourite = *rollback_fav;
+                live.favourites = *rollback_count;
             }
         }
         RemoteMutation::ToggleFavouriteStaff {
@@ -2127,6 +2300,10 @@ fn rollback_mutation(state: &mut AppState, mutation: &crate::api::mutations::Rem
                 st.is_favourite = *rollback_fav;
                 st.favourites = *rollback_count;
             }
+            if let Some(live) = state.staff_cache.get_mut(id) {
+                live.is_favourite = *rollback_fav;
+                live.favourites = *rollback_count;
+            }
         }
         RemoteMutation::ToggleFavouriteStudio {
             id,
@@ -2136,6 +2313,10 @@ fn rollback_mutation(state: &mut AppState, mutation: &crate::api::mutations::Rem
             if let Some(st) = state.studios.iter_mut().find(|s| s.id == *id) {
                 st.is_favourite = *rollback_fav;
                 st.favourites = *rollback_count;
+            }
+            for cached in state.studio_cache.values_mut().filter(|c| c.id == *id) {
+                cached.is_favourite = *rollback_fav;
+                cached.favourites = *rollback_count;
             }
         }
         RemoteMutation::PostActivity { local_id, .. } => {
@@ -2172,59 +2353,84 @@ fn reapply_mutation_optimistic(
         RemoteMutation::SaveEntry {
             media_id, entry, ..
         } => {
-            if let Some(m) = state.media.iter_mut().find(|m| m.id == *media_id) {
-                m.list_entry = Some(entry.clone());
-            }
-            if let Some(bm) = state.browse_live_items.iter_mut().find(|m| m.id == *media_id) {
-                bm.list_entry = Some(entry.clone());
-            }
+            let _ = ensure_media_in_library(state, *media_id);
+            sync_entry_across_caches(state, *media_id, Some(entry));
         }
         RemoteMutation::DeleteEntry { media_id, .. } => {
-            if let Some(m) = state.media.iter_mut().find(|m| m.id == *media_id) {
-                m.list_entry = None;
-            }
-            if let Some(bm) = state.browse_live_items.iter_mut().find(|m| m.id == *media_id) {
-                bm.list_entry = None;
-            }
+            sync_entry_across_caches(state, *media_id, None);
         }
-        RemoteMutation::ToggleFavouriteMedia { media_id, .. } => {
-            if let Some(m) = state.media.iter_mut().find(|m| m.id == *media_id) {
-                m.is_favourite = !m.is_favourite;
-                m.favourites = if m.is_favourite {
-                    m.favourites.saturating_add(1)
-                } else {
-                    m.favourites.saturating_sub(1)
-                };
-            }
+        RemoteMutation::ToggleFavouriteMedia {
+            media_id,
+            rollback_fav,
+            rollback_count,
+            ..
+        } => {
+            let next_fav = !rollback_fav;
+            let next_count = if next_fav {
+                rollback_count.saturating_add(1)
+            } else {
+                rollback_count.saturating_sub(1)
+            };
+            sync_favourite_media_across_caches(state, *media_id, next_fav, next_count);
         }
-        RemoteMutation::ToggleFavouriteCharacter { id, .. } => {
+        RemoteMutation::ToggleFavouriteCharacter {
+            id,
+            rollback_fav,
+            rollback_count,
+        } => {
+            let next_fav = !rollback_fav;
+            let next_count = if next_fav {
+                rollback_count.saturating_add(1)
+            } else {
+                rollback_count.saturating_sub(1)
+            };
             if let Some(ch) = state.characters.iter_mut().find(|c| c.id == *id) {
-                ch.is_favourite = !ch.is_favourite;
-                ch.favourites = if ch.is_favourite {
-                    ch.favourites.saturating_add(1)
-                } else {
-                    ch.favourites.saturating_sub(1)
-                };
+                ch.is_favourite = next_fav;
+                ch.favourites = next_count;
+            }
+            if let Some(live) = state.character_cache.get_mut(id) {
+                live.is_favourite = next_fav;
+                live.favourites = next_count;
             }
         }
-        RemoteMutation::ToggleFavouriteStaff { id, .. } => {
+        RemoteMutation::ToggleFavouriteStaff {
+            id,
+            rollback_fav,
+            rollback_count,
+        } => {
+            let next_fav = !rollback_fav;
+            let next_count = if next_fav {
+                rollback_count.saturating_add(1)
+            } else {
+                rollback_count.saturating_sub(1)
+            };
             if let Some(st) = state.staff.iter_mut().find(|s| s.id == *id) {
-                st.is_favourite = !st.is_favourite;
-                st.favourites = if st.is_favourite {
-                    st.favourites.saturating_add(1)
-                } else {
-                    st.favourites.saturating_sub(1)
-                };
+                st.is_favourite = next_fav;
+                st.favourites = next_count;
+            }
+            if let Some(live) = state.staff_cache.get_mut(id) {
+                live.is_favourite = next_fav;
+                live.favourites = next_count;
             }
         }
-        RemoteMutation::ToggleFavouriteStudio { id, .. } => {
+        RemoteMutation::ToggleFavouriteStudio {
+            id,
+            rollback_fav,
+            rollback_count,
+        } => {
+            let next_fav = !rollback_fav;
+            let next_count = if next_fav {
+                rollback_count.saturating_add(1)
+            } else {
+                rollback_count.saturating_sub(1)
+            };
             if let Some(st) = state.studios.iter_mut().find(|s| s.id == *id) {
-                st.is_favourite = !st.is_favourite;
-                st.favourites = if st.is_favourite {
-                    st.favourites.saturating_add(1)
-                } else {
-                    st.favourites.saturating_sub(1)
-                };
+                st.is_favourite = next_fav;
+                st.favourites = next_count;
+            }
+            for cached in state.studio_cache.values_mut().filter(|c| c.id == *id) {
+                cached.is_favourite = next_fav;
+                cached.favourites = next_count;
             }
         }
         RemoteMutation::PostActivity { local_id, text } => {

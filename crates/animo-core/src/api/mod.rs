@@ -176,9 +176,11 @@ impl AniListClient {
         filters: &BrowseFilters,
         page: u32,
         per_page: u32,
+        show_adult_content: bool,
         offline_read_only: bool,
     ) -> Result<(Vec<Media>, PageInfo, RateLimitState), ApiError> {
-        let vars = encode_browse_variables(media_type, filters, page, per_page)?;
+        let vars =
+            encode_browse_variables(media_type, filters, page, per_page, show_adult_content)?;
         let resp = self.execute(queries::BROWSE_MEDIA_QUERY, Some(&vars), offline_read_only)?;
         let (items, info) =
             parser::parse_browse_page_response(&resp.body).map_err(ApiError::Json)?;
@@ -395,6 +397,7 @@ pub fn encode_browse_variables(
     filters: &BrowseFilters,
     page: u32,
     per_page: u32,
+    show_adult_content: bool,
 ) -> Result<String, ApiError> {
     let mut out = String::new();
     let mut w = JsonWriter::compact(&mut out);
@@ -475,6 +478,9 @@ pub fn encode_browse_variables(
     }
     if filters.licensed_only {
         w.field_bool("isLicensed", true).map_err(map_err)?;
+    }
+    if !show_adult_content {
+        w.field_bool("isAdult", false).map_err(map_err)?;
     }
     if !filters.genres.is_empty() {
         w.key("genreIn").map_err(map_err)?;

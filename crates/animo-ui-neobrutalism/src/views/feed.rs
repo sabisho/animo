@@ -260,18 +260,21 @@ pub fn feed_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Break
                 item.like_count
             );
 
-            let mut actions = row().gap(sp.s2).center_y().flex_wrap().child(button(
-                skin,
-                ctx,
-                ButtonConfig::new(&like_key, &like_lbl).variant(if item.is_liked {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Secondary
-                }),
-                move |st: &mut AppHostState, tx: &mut Tx| {
-                    st.dispatch_action(AppAction::ToggleFeedLike { id: fid }, tx);
-                },
-            ));
+            let mut actions = row().gap(sp.s2).center_y().flex_wrap();
+            if item.kind == FeedKind::Activity {
+                actions = actions.child(button(
+                    skin,
+                    ctx,
+                    ButtonConfig::new(&like_key, &like_lbl).variant(if item.is_liked {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    }),
+                    move |st: &mut AppHostState, tx: &mut Tx| {
+                        st.dispatch_action(AppAction::ToggleFeedLike { id: fid }, tx);
+                    },
+                ));
+            }
             if let Some(mid) = item.media_id {
                 let open_key = format!("feed-open-{fid}");
                 actions = actions.child(button(

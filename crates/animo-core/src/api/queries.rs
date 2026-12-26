@@ -73,7 +73,8 @@ query BrowseMedia(
   $onList: Boolean,
   $isLicensed: Boolean,
   $genreIn: [String],
-  $sort: [MediaSort]
+  $sort: [MediaSort],
+  $isAdult: Boolean
 ) {
   Page(page: $page, perPage: $perPage) {
     pageInfo { currentPage lastPage hasNextPage total }
@@ -91,7 +92,7 @@ query BrowseMedia(
       isLicensed: $isLicensed,
       genre_in: $genreIn,
       sort: $sort,
-      isAdult: false
+      isAdult: $isAdult
     ) {
       id type format status isLicensed
       title { romaji english native }

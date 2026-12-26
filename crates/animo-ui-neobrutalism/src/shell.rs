@@ -537,11 +537,27 @@ impl AppHostState {
                     per_page,
                 } => {
                     let offline = self.core.settings.offline_read_only;
-                    let input: (String, MediaType, BrowseFilters, u32, u32, bool) =
-                        (cache_key, media_type, filters, page, per_page, offline);
+                    let show_adult = self.core.settings.show_adult_content;
+                    let input: (String, MediaType, BrowseFilters, u32, u32, bool, bool) = (
+                        cache_key,
+                        media_type,
+                        filters,
+                        page,
+                        per_page,
+                        show_adult,
+                        offline,
+                    );
                     self.ui.browse_latest.request(
                         input,
-                        move |(cache_key, media_type, filters, page, per_page, offline)| {
+                        move |(
+                            cache_key,
+                            media_type,
+                            filters,
+                            page,
+                            per_page,
+                            show_adult,
+                            offline,
+                        )| {
                             let creds = rune::credentials::Credentials::system();
                             let opt_token = creds
                                 .read_account(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
@@ -552,7 +568,7 @@ impl AppHostState {
                                 AniListClient::new(Some(Arc::new(NativeTlsConnector)));
                             client.set_bearer_token(opt_token);
                             match client.fetch_browse_page(
-                                media_type, &filters, page, per_page, offline,
+                                media_type, &filters, page, per_page, show_adult, offline,
                             ) {
                                 Ok((items, page_info, rate_limit)) => BrowseFetchOutcome::Loaded {
                                     cache_key,
@@ -2184,5 +2200,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn live_browse_plan_to_watch_works_on_card_and_detail() {
+        let mut st = state_for_size(1280.0, false);
+        let mut live = st.core.media[0].clone();
+        live.id = 99_999;
+        live.list_entry = None;
+        live.title.english = Some("Live Test Show".to_owned());
+        st.core.browse_live_items = vec![live];
+        st.core.browse_live_active = true;
+        st.core.browse_page_info = PageInfo {
+            current_page: 1,
+            last_page: 1,
+            has_next_page: false,
+            total: 1,
+        };
+        st.core.nav.current = Route::Browse;
+        st.core.nav.origin_top_level = Route::Browse;
+
+        let mut rt = Runtime::new(st, view, (1280.0, 800.0), Env::default());
+        rt.frame(0.0);
+
+        // 1. Click yellow + Plan to Watch button on live Browse card.
+        let (px, py) = rt.find("plan-card-99999").expect("plan-card-99999");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.core.find_media(99_999).unwrap().list_entry.as_ref().unwrap().status,
+            animo_core::ListStatus::Planning
+        );
+        assert!(rt.find("browse-status-99999").is_some());
+
+        // 2. Undo reverts Browse card back to + Plan to Watch.
+        let (ux, uy) = rt.find("toast-undo-0").expect("toast-undo-0");
+        rt.pointer_down(ux, uy);
+        rt.pointer_up(ux, uy);
+        rt.frame(0.0);
+        assert!(rt.state.core.find_media(99_999).unwrap().list_entry.is_none());
+        assert!(rt.find("plan-card-99999").is_some());
+
+        // 3. Open Detail page and click yellow + Plan to Watch there.
+        let (tx, ty) = rt.find("poster-title-99999").expect("poster-title-99999");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(0.0);
+        assert_eq!(rt.state.core.nav.current, Route::Detail { media_id: 99_999 });
+
+        let (dx, dy) = rt.find("detail-plan-btn").expect("detail-plan-btn");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.core.find_media(99_999).unwrap().list_entry.as_ref().unwrap().status,
+            animo_core::ListStatus::Planning
+        );
+        assert!(rt.find("detail-status-dd").is_some());
     }
 }
