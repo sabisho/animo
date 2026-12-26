@@ -89,38 +89,39 @@ pub fn feed_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Break
             BadgeTone::Neutral
         },
     );
-    let action_row = row()
+    let refresh_btn = button(
+        skin,
+        ctx,
+        ButtonConfig::new(
+            "feed-refresh-btn",
+            if s.core.feed_loading {
+                "Refreshing…"
+            } else {
+                "Refresh"
+            },
+        )
+        .variant(ButtonVariant::Secondary)
+        .disabled(s.core.feed_loading),
+        |st: &mut AppHostState, tx: &mut Tx| {
+            st.dispatch_action(AppAction::FetchFeed, tx);
+        },
+    );
+    let mark_read_btn = button(
+        skin,
+        ctx,
+        ButtonConfig::new("feed-mark-read", "Mark All Read")
+            .variant(ButtonVariant::Secondary)
+            .disabled(unread == 0),
+        |st: &mut AppHostState, tx: &mut Tx| {
+            st.dispatch_action(AppAction::MarkAllFeedRead, tx);
+        },
+    );
+    let buttons_pair = row()
         .gap(sp.s2)
         .center_y()
         .flex_wrap()
-        .child(unread_badge)
-        .child(button(
-            skin,
-            ctx,
-            ButtonConfig::new(
-                "feed-refresh-btn",
-                if s.core.feed_loading {
-                    "Refreshing…"
-                } else {
-                    "Refresh"
-                },
-            )
-            .variant(ButtonVariant::Secondary)
-            .disabled(s.core.feed_loading),
-            |st: &mut AppHostState, tx: &mut Tx| {
-                st.dispatch_action(AppAction::FetchFeed, tx);
-            },
-        ))
-        .child(button(
-            skin,
-            ctx,
-            ButtonConfig::new("feed-mark-read", "Mark All Read")
-                .variant(ButtonVariant::Secondary)
-                .disabled(unread == 0),
-            |st: &mut AppHostState, tx: &mut Tx| {
-                st.dispatch_action(AppAction::MarkAllFeedRead, tx);
-            },
-        ));
+        .child(refresh_btn)
+        .child(mark_read_btn);
     let header = card(
         skin,
         ctx,
@@ -130,7 +131,13 @@ pub fn feed_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Break
                 .w_full()
                 .gap(sp.s3)
                 .child(el().w_full().min_w(0.0).child(filter_tabs))
-                .child(action_row)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(sp.s2)
+                        .child(el().self_start().child(unread_badge))
+                        .child(buttons_pair),
+                )
         } else {
             row()
                 .w_full()
@@ -139,7 +146,14 @@ pub fn feed_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Break
                 .justify_between()
                 .flex_wrap()
                 .child(el().min_w(0.0).child(filter_tabs))
-                .child(action_row)
+                .child(
+                    row()
+                        .gap(sp.s2)
+                        .center_y()
+                        .flex_wrap()
+                        .child(unread_badge)
+                        .child(buttons_pair),
+                )
         },
     );
 

@@ -31,7 +31,7 @@ use crate::components::poster_card::{
     PosterCardMode, framed_poster_artwork, pager_footer, poster_card_sized_with_cover, poster_grid,
     responsive_poster_grid_metrics,
 };
-use crate::theme::content_grid_width_dp;
+use crate::theme::{canvas_section_heading, canvas_subtitle, content_grid_width_dp};
 
 use crate::shell::AppHostState;
 
@@ -867,11 +867,7 @@ fn build_overview_tab(
     let mut out = col().w_full().gap(sp.s4).child(facts_row);
     if !rec_cards.is_empty() {
         out = out
-            .child(
-                text(t.label_sm.format_text("Recommendations"))
-                    .font(t.label_sm.to_text_style())
-                    .color(c.text_muted),
-            )
+            .child(canvas_section_heading(skin, "Recommendations"))
             .child(poster_grid(cols, gap, rec_cards))
             .child(rec_pager);
     }
@@ -1127,20 +1123,12 @@ fn build_cast_tab(
         let mut out = col().w_full().gap(sp.s4);
         if !cast_cards.is_empty() {
             out = out
-                .child(
-                    text(t.label_sm.format_text("Characters & Voice Cast"))
-                        .font(t.label_sm.to_text_style())
-                        .color(c.text_muted),
-                )
+                .child(canvas_section_heading(skin, "Characters & Voice Cast"))
                 .child(adaptive_grid(skin, avail_w, 380.0, 14.0, cast_cards));
         }
         if !staff_cards.is_empty() {
             out = out
-                .child(
-                    text(t.label_sm.format_text("Production Staff"))
-                        .font(t.label_sm.to_text_style())
-                        .color(c.text_muted),
-                )
+                .child(canvas_section_heading(skin, "Production Staff"))
                 .child(adaptive_grid(skin, avail_w, 220.0, 14.0, staff_cards));
         }
         return out;
@@ -1259,17 +1247,9 @@ fn build_cast_tab(
     col()
         .w_full()
         .gap(sp.s4)
-        .child(
-            text(t.label_sm.format_text("Characters & Voice Cast"))
-                .font(t.label_sm.to_text_style())
-                .color(c.text_muted),
-        )
+        .child(canvas_section_heading(skin, "Characters & Voice Cast"))
         .child(adaptive_grid(skin, avail_w, 380.0, 14.0, cast_cards))
-        .child(
-            text(t.label_sm.format_text("Production Staff"))
-                .font(t.label_sm.to_text_style())
-                .color(c.text_muted),
-        )
+        .child(canvas_section_heading(skin, "Production Staff"))
         .child(adaptive_grid(skin, avail_w, 220.0, 14.0, staff_cards))
 }
 
@@ -1552,11 +1532,10 @@ fn build_reviews_stats_tab(
                 }),
         );
 
-        let mut reviews_col = col().w_full().gap(sp.s3).child(
-            text(t.label_sm.format_text("User Reviews"))
-                .font(t.label_sm.to_text_style())
-                .color(c.text_muted),
-        );
+        let mut reviews_col = col()
+            .w_full()
+            .gap(sp.s3)
+            .child(canvas_section_heading(skin, "User Reviews"));
         if live.reviews.is_empty() {
             reviews_col = reviews_col.child(card(
                 skin,
@@ -1742,11 +1721,10 @@ fn build_reviews_stats_tab(
             )),
     );
 
-    let mut reviews_col = col().w_full().gap(sp.s3).child(
-        text(t.label_sm.format_text("User Reviews"))
-            .font(t.label_sm.to_text_style())
-            .color(c.text_muted),
-    );
+    let mut reviews_col = col()
+        .w_full()
+        .gap(sp.s3)
+        .child(canvas_section_heading(skin, "User Reviews"));
     for (idx, rev) in reviews_for_media(media.id).into_iter().enumerate() {
         const REV_KEYS: [&str; 4] = ["rev-0", "rev-1", "rev-2", "rev-3"];
         let key = REV_KEYS.get(idx).copied().unwrap_or("rev-0");
@@ -2023,12 +2001,7 @@ pub fn detail_view(
             .color(c.text_primary),
     );
     if !alt_subtitle.is_empty() {
-        title_block = title_block.child(
-            text(alt_subtitle)
-                .wrap()
-                .font(t.body_sm.to_text_style())
-                .color(c.text_muted),
-        );
+        title_block = title_block.child(canvas_subtitle(skin, alt_subtitle));
     }
     let title_block = title_block.child(el().pt(sp.s1).child(badges_row));
 

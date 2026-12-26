@@ -4,6 +4,7 @@ use animo_core::{DensityChoice, FocusSlot, NoticeTone, SimpleDate, ThemeChoice};
 use neo_brutalism_rune::{
     Breakpoint, CalendarDate, Density, NeoBrutalismTheme, Skin, ThemeContext, ThemeMode, ToastTone,
 };
+use rune::{El, el, text};
 
 /// Maximum inner content width (`dp`) centered inside the scroll viewport on ultra-wide displays.
 pub const MAX_CONTENT_WIDTH_DP: f32 = 1360.0;
@@ -104,4 +105,41 @@ pub fn content_grid_width_dp(
     };
     let outer_pad = 44.0 + ctx.safe_area.left + ctx.safe_area.right;
     (ctx.viewport_size.0 - nav_w - outer_pad).clamp(240.0, MAX_CONTENT_WIDTH_DP)
+}
+
+/// Renders an uppercase `label_sm` section heading sitting directly over the `DotGrid` canvas
+/// with a subtle `surface_canvas` knockout and `text_primary` ink so dots never cut through thin
+/// letterforms.
+#[inline]
+pub fn canvas_section_heading(skin: &dyn Skin, label: &str) -> El {
+    let c = skin.colors();
+    let t = skin.typography();
+    el().self_start()
+        .px(4.0)
+        .py(1.0)
+        .fill(c.surface_canvas)
+        .child(
+            text(t.label_sm.format_text(label))
+                .single_line()
+                .font(t.label_sm.to_text_style())
+                .color(c.text_primary),
+        )
+}
+
+/// Renders a secondary subtitle (native / romaji title, language) sitting directly over the
+/// `DotGrid` canvas with a subtle `surface_canvas` knockout for crisp micro-legibility.
+#[inline]
+pub fn canvas_subtitle(skin: &dyn Skin, subtitle: impl AsRef<str>) -> El {
+    let c = skin.colors();
+    let t = skin.typography();
+    el().self_start()
+        .px(4.0)
+        .py(1.0)
+        .fill(c.surface_canvas)
+        .child(
+            text(subtitle.as_ref())
+                .wrap()
+                .font(t.body_sm.to_text_style())
+                .color(c.text_muted),
+        )
 }

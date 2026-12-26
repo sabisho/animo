@@ -20,7 +20,7 @@ use crate::components::{
     responsive_poster_grid_metrics,
 };
 use crate::shell::AppHostState;
-use crate::theme::content_grid_width_dp;
+use crate::theme::{canvas_section_heading, canvas_subtitle, content_grid_width_dp};
 
 fn entity_hero_metrics(skin: &dyn Skin, bp: Breakpoint, avail_w: f32) -> (f32, bool) {
     let gap = skin.dashboard().bento_gap;
@@ -333,11 +333,7 @@ pub fn character_view(
                 .color(c.text_primary),
         );
         if !ch.native_name.is_empty() {
-            header = header.child(
-                text(&ch.native_name)
-                    .font(t.body_sm.to_text_style())
-                    .color(c.text_muted),
-            );
+            header = header.child(canvas_subtitle(skin, &ch.native_name));
         }
 
         let mut right = col().w_full().gap(sp.s4).child(header);
@@ -441,11 +437,7 @@ pub fn character_view(
         let mut out = col().w_full().gap(sp.s4).child(hero);
         if !appearance_cards.is_empty() {
             out = out
-                .child(
-                    text(t.label_sm.format_text("Appearances & Voice Actors"))
-                        .font(t.label_sm.to_text_style())
-                        .color(c.text_muted),
-                )
+                .child(canvas_section_heading(skin, "Appearances & Voice Actors"))
                 .child(adaptive_grid(skin, avail_w, 380.0, 14.0, appearance_cards));
         }
         return out;
@@ -607,11 +599,7 @@ pub fn character_view(
                 .font(t.heading_1.to_text_style())
                 .color(c.text_primary),
         )
-        .child(
-            text(&ch.native_name)
-                .font(t.body_sm.to_text_style())
-                .color(c.text_muted),
-        )
+        .child(canvas_subtitle(skin, &ch.native_name))
         .child(
             row()
                 .gap(sp.s2)
@@ -699,11 +687,7 @@ pub fn character_view(
         .w_full()
         .gap(sp.s4)
         .child(hero)
-        .child(
-            text(t.label_sm.format_text("Appearances & Voice Actors"))
-                .font(t.label_sm.to_text_style())
-                .color(c.text_muted),
-        )
+        .child(canvas_section_heading(skin, "Appearances & Voice Actors"))
         .child(adaptive_grid(skin, avail_w, 380.0, 14.0, appearance_cards))
 }
 
@@ -812,11 +796,7 @@ pub fn staff_view(
                 .color(c.text_primary),
         );
         if !subtitle.is_empty() {
-            header = header.child(
-                text(subtitle)
-                    .font(t.body_sm.to_text_style())
-                    .color(c.text_muted),
-            );
+            header = header.child(canvas_subtitle(skin, subtitle));
         }
         if !person.occupations.is_empty() {
             header = header.child(el().pt(sp.s1).child(badges_row));
@@ -925,11 +905,7 @@ pub fn staff_view(
                 })
                 .collect();
             out = out
-                .child(
-                    text(t.label_sm.format_text("Voiced Characters"))
-                        .font(t.label_sm.to_text_style())
-                        .color(c.text_muted),
-                )
+                .child(canvas_section_heading(skin, "Voiced Characters"))
                 .child(adaptive_grid(skin, avail_w, 380.0, 14.0, cards));
         }
 
@@ -999,11 +975,7 @@ pub fn staff_view(
                 })
                 .collect();
             out = out
-                .child(
-                    text(t.label_sm.format_text("Production Credits"))
-                        .font(t.label_sm.to_text_style())
-                        .color(c.text_muted),
-                )
+                .child(canvas_section_heading(skin, "Production Credits"))
                 .child(adaptive_grid(skin, avail_w, 260.0, 14.0, cards));
         }
         return out;
@@ -1149,11 +1121,10 @@ pub fn staff_view(
                 .font(t.heading_1.to_text_style())
                 .color(c.text_primary),
         )
-        .child(
-            text(format!("{} · {}", person.native_name, person.language))
-                .font(t.body_sm.to_text_style())
-                .color(c.text_muted),
-        )
+        .child(canvas_subtitle(
+            skin,
+            format!("{} · {}", person.native_name, person.language),
+        ))
         .child(badges_row)
         .child(card(
             skin,
@@ -1248,11 +1219,7 @@ pub fn staff_view(
             })
             .collect();
         out = out
-            .child(
-                text(t.label_sm.format_text("Voiced Characters"))
-                    .font(t.label_sm.to_text_style())
-                    .color(c.text_muted),
-            )
+            .child(canvas_section_heading(skin, "Voiced Characters"))
             .child(adaptive_grid(skin, avail_w, 380.0, 14.0, cards));
     }
 
@@ -1321,11 +1288,7 @@ pub fn staff_view(
             })
             .collect();
         out = out
-            .child(
-                text(t.label_sm.format_text("Production Credits"))
-                    .font(t.label_sm.to_text_style())
-                    .color(c.text_muted),
-            )
+            .child(canvas_section_heading(skin, "Production Credits"))
             .child(adaptive_grid(skin, avail_w, 260.0, 14.0, cards));
     }
 

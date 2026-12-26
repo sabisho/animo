@@ -20,7 +20,7 @@ use crate::components::{
     responsive_poster_grid_metrics,
 };
 use crate::shell::AppHostState;
-use crate::theme::content_grid_width_dp;
+use crate::theme::{SHORT_LANDSCAPE_MAX_H_DP, content_grid_width_dp};
 
 const ANIME_FORMATS: [MediaFormat; 7] = [
     MediaFormat::Tv,
@@ -104,7 +104,8 @@ pub fn browse_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Bre
             default.min(card_inner_w)
         }
     };
-    let collapse_primary_dropdowns = ctx.viewport_size.0 < 540.0;
+    let short_landscape = ctx.viewport_size.1 <= SHORT_LANDSCAPE_MAX_H_DP;
+    let collapse_primary_dropdowns = ctx.viewport_size.0 < 540.0 || short_landscape;
     let mt = s.core.browse_media_type;
     let f = &s.core.browse_filters;
     let (filtered, page_info) = s.core.current_browse_page_items();
@@ -717,9 +718,10 @@ pub fn browse_view(s: &AppHostState, skin: &dyn Skin, ctx: ThemeContext, bp: Bre
     let is_default_anime_season =
         mt == MediaType::Anime && f.season == Some(s.core.today.current_season());
     let is_default_anime_status = mt == MediaType::Anime && f.status == Some(MediaStatus::Releasing);
-    let show_year_chip = f.year.is_some() && !(is_compact && is_default_anime_year);
-    let show_season_chip = f.season.is_some() && !(is_compact && is_default_anime_season);
-    let show_status_chip = f.status.is_some() && !(is_compact && is_default_anime_status);
+    let hide_default_chips = is_compact || short_landscape;
+    let show_year_chip = f.year.is_some() && !(hide_default_chips && is_default_anime_year);
+    let show_season_chip = f.season.is_some() && !(hide_default_chips && is_default_anime_season);
+    let show_status_chip = f.status.is_some() && !(hide_default_chips && is_default_anime_status);
     let has_visible_chips = !f.query.trim().is_empty()
         || !f.genres.is_empty()
         || show_year_chip
