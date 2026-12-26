@@ -1,6 +1,6 @@
 # Animo — Design Tokens & Layout Quick Reference
 
-Zero-lookup cheat sheet matching `neo_brutalism_rune` v1.0.0 (`Neo-Brutalism v3.2.0`) and finalized `design/animo-mockup.html`.
+Zero-lookup cheat sheet matching `neo_brutalism_rune` v1.1.1 (`Neo-Brutalism v3.2.0`) and finalized `design/animo-mockup.html`.
 
 > **Rule:** Never hardcode hex values, radii, border widths, font names, or shadow offsets in Rust app code — read them from `skin.colors()`, `skin.spacing()`, `skin.border_widths()`, `skin.typography()`, and `neo_brutalism_rune` widgets.
 

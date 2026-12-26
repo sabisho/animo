@@ -8,7 +8,7 @@
 2. **Phase 1 — App Scaffold & Shell (100% Rune-Native)**
    - Initialize `Cargo.toml` with **only** `rune` + `neo_brutalism_rune` (zero third-party crates; see [RUNE_NATIVE_APIS.md](RUNE_NATIVE_APIS.md) and [ARCHITECTURE.md](ARCHITECTURE.md)).
    - Wire `configure_app_fonts`, `NeoBrutalismTheme::preset_for_mode(ctx.mode)`, `NavChoreography::sync_for_view`, unified `topbar_h` (`60dp`/`56dp`/`52dp`), `NavStack`, `overlay_host`, and `Escape` handler.
-   - Implement `helpers.rs` (plus `rune::rune_json` / `rune::prefs` readiness) with unit tests (`format_card_meta`, `format_score`, `matches_media_query`, `normalize_auto_entry`, `status_text`).
+   - Implement `helpers/` (plus `rune::rune_json` / `rune::prefs` readiness) with unit tests (`format_card_meta`, `format_score`, `matches_media_query`, `normalize_auto_entry`, `status_text`).
 3. **Phase 2 — All Screens on Synthetic Fixture Data**
    - Build `My List`, `Browse`, `Media Detail`, `Character`, `Staff`, `Studio`, `Schedule`, `Stats`, `Feed`, `Settings` + `Overlays` (`catalog_search`, `edit` + `date_picker`, `confirm`, capped `toasts`) strictly matching [DESIGN_BLUEPRINT.md](../DESIGN_BLUEPRINT.md) and composing `#2–#5` in `src/components/`.
    - Verify full responsiveness & Light/Dark parity before adding network complexity.

@@ -5,7 +5,7 @@
 ## Status
 - **Design & Interactive Mockup:** `FINALIZED & LOCKED` (2026-12-26)
 - **Visual Reference Prototype:** [design/animo-mockup.html](../design/animo-mockup.html) (HTML/CSS/JS synthetic-data reference only — not shipped)
-- **Next Phase:** Native Rust implementation (`anomalyco/rune` + `neo_brutalism_rune`) — see [BUILD_ROADMAP.md](BUILD_ROADMAP.md)
+- **Status:** 4-crate native Rust workspace (`animo-core`, `animo-tls`, `animo-ui-neobrutalism`, `animo-app`) on `anomalyco/rune` + `neo_brutalism_rune v1.1.1` — see [BUILD_ROADMAP.md](BUILD_ROADMAP.md)
 
 ## Quick Lookup Table
 
@@ -35,5 +35,5 @@ Loaded on demand (progressive disclosure) to keep context lean:
 ## External Library Reference
 - Local `neo_brutalism_rune` checkout (if available on machine): `/home/sabisho/Projects/UI-Styles/NeoBrutalism/Rust-Library(RuneKit)/`
 - Catalog lookup: `COMPONENT_CATALOG.md` inside that repo
-- Upstream GitHub: `https://github.com/sabisho/neobrutalist-rune` (`v1.0.0`)
+- Upstream GitHub: `https://github.com/sabisho/neobrutalist-rune` (`v1.1.1`)
 - GUI Engine: `https://github.com/anomalyco/rune` (pinned `rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75"`)

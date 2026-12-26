@@ -17,7 +17,7 @@ rust-version = "1.99.1"
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
-neo_brutalism_rune = { git = "https://github.com/sabisho/neobrutalist-rune.git", tag = "v1.0.0" }
+neo_brutalism_rune = { git = "https://github.com/sabisho/neobrutalist-rune.git", tag = "v1.1.1" }
 # Phase 3–4 first-party Rune sibling crates (exact same URL + rev; add only when needed):
 # rune-http   = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
 # rune-url    = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
@@ -42,7 +42,7 @@ Already re-exported directly from `rune::*` (zero extra `Cargo.toml` entries nee
 > **Development tip:** While promoting widgets upstream, temporarily override `neo_brutalism_rune` with a local `path` dependency (or `[patch]`), then restore the `git` tag once merged.
 > **TLS note:** `rune-http` uses pluggable `IoStream` / `TlsConnector` traits and ships zero bundled TLS. In Phase 3, wire OS-native TLS first; only add a minimal TLS crate if a target has no usable OS-native TLS binding (and document why in `RUNE_NATIVE_APIS.md`).
 
-## 2. Recommended Module Tree (3-Crate Workspace)
+## 2. Module Tree (4-Crate Workspace)
 
 See [UI_ARCHITECTURE.md](UI_ARCHITECTURE.md) for the compiler-enforced Core ↔ UI skin boundary and recipe for adding a new skin.
 
@@ -50,31 +50,37 @@ See [UI_ARCHITECTURE.md](UI_ARCHITECTURE.md) for the compiler-enforced Core ↔ 
 Cargo.toml                   # Workspace (resolver = "3", pinned anomalyco/rune rev = fe9b5cf)
 crates/
 ├── animo-core/              # Headless core (ZERO rune UI/GPU/window, ZERO neo_brutalism_rune!)
-│   ├── Cargo.toml           # Deps: rune-json, rune-time (+ rune-http/url/base64/sha/rand/core in Phase 3–4)
+│   ├── Cargo.toml           # Deps: rune-base64, rune-core, rune-http, rune-json, rune-rand, rune-sha, rune-time, rune-url
 │   └── src/
-│       ├── lib.rs           # Clean public API re-exports
+│       ├── lib.rs           # Clean public API re-exports (#![forbid(unsafe_code)])
 │       ├── model.rs         # Domain types: SimpleDate, Media, MediaListEntry, Settings, Overlay, ToastItem
 │       ├── router.rs        # Route, DetailTab, HistoryEntry, NavStack (scroll/tab back-stack)
-│       ├── actions.rs       # AppAction, AppEffect, FocusSlot, dispatch(&mut AppState, AppAction)
-│       ├── state.rs         # Pure AppState (no UI chrome / animation / breakpoint fields!)
-│       ├── codec.rs         # rune_json Settings/cache codecs (zero serde)
-│       ├── helpers.rs       # Pure testable helpers (card meta, score fmt, search match, auto-entry)
-│       ├── api/             # (Phase 3–4) AniListClient (rune-http + pluggable TLS), OAuth2 PKCE, queries/mutations
-│       └── cache/           # (Phase 3–4) Atomic rune_json files in AppDirs::cache() + Offline Read-Only
+│       ├── actions/         # mod, browse_fetch, list_mutations, mutation_sync, session
+│       ├── state/           # mod, caches (generic LRU helper), tests
+│       ├── codec.rs         # Settings & synced-list rune_json codecs (zero serde)
+│       ├── cache_codec.rs   # Browse, dossier, & feed rune_json codecs
+│       ├── helpers/         # mod (card meta, score fmt, date fmt, auto-entry), rich_text, tests
+│       ├── api/             # mod, auth, mutations, queries, parser/{mod,detail,feed,tests}
+│       └── cache.rs         # LocalStore (AppDirs, Prefs, SWR TTLs, symlink/size/0600 hardening)
 │
-├── animo-ui-neobrutalism/   # Swappable UI skin #1 (Neo-Brutalism v3.2 via rune + neo_brutalism_rune)
-│   ├── Cargo.toml           # Deps: animo-core, rune, neo_brutalism_rune
+├── animo-tls/               # Runtime-loaded OpenSSL TlsConnector adapter for rune-http
+│   ├── Cargo.toml
+│   └── src/                 # lib.rs, unix.rs
+│
+├── animo-ui-neobrutalism/   # Swappable UI skin #1 (Neo-Brutalism v3.2 via rune + neo_brutalism_rune v1.1.1)
+│   ├── Cargo.toml           # Deps: animo-core, animo-tls, rune, rune-base64, rune-rand, rune-sha, neo_brutalism_rune
 │   └── src/
-│       ├── lib.rs           # Exports run(AppState), view(), on_key_capture(), AppHostState, UiState
-│       ├── theme.rs         # Adapters (ThemeChoice/DensityChoice/NoticeTone/SimpleDate/FocusSlot) + topbar_h_dp
-│       ├── shell.rs         # UiState, AppHostState, AppShell wiring, overlay_host, Escape -> AppAction
-│       ├── components/      # top_bar.rs (+ Phase 2: poster_card, numeric_stepper, search_input, cast_pair_card)
-│       └── views/           # (Phase 2: my_list, detail, character, staff, studio, browse, schedule, stats, feed, settings, overlays)
+│       ├── lib.rs           # run(), AppSpec, CJK fallback validation, off-UI cache/session restore
+│       ├── oauth_server.rs  # Hardened 127.0.0.1:19876 loopback OAuth2 callback server
+│       ├── theme.rs         # Skin adapters, SCORE_PRESETS, score_preset_index, render_rich_paragraphs
+│       ├── shell/           # mod, bg, disk_io, images, effects (spawn_swr_fetch), nav_icons, tests
+│       ├── components/      # cast_pair_card, controls, dossier, poster_card, top_bar
+│       └── views/           # browse/, detail/, entities/, feed, my_list, overlays, schedule, settings/, stats
 │
 └── animo-app/               # Thin binary composition root (feature flags choose active UI skin)
     ├── Cargo.toml           # default = ["ui-neobrutalism"]
     └── src/
-        └── main.rs          # ~15 lines: creates AppState and launches selected UI crate
+        └── main.rs          # ~11 lines: launches selected UI crate (#![forbid(unsafe_code)])
 ```
 
 ## 3. Core Routing & Navigation State (`router.rs`)
@@ -108,7 +114,7 @@ pub struct HistoryEntry {
 - **No `Alt+1..6` keycap badges** inside sidebar/rail, and **no "jump to screen" command palette**.
 - **`Escape` precedence:** Open dropdown → open calendar picker → active modal/sheet overlay (restoring `focus_return`) → pop dossier `nav_stack`.
 
-## 4. Pure Shared Helpers (`helpers.rs`)
+## 4. Pure Shared Helpers (`helpers/`)
 
 Implement these exact pure functions with unit tests (mirroring finalized `design/animo-mockup.html`):
 

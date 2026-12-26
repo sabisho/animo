@@ -2,7 +2,7 @@
 
 > **Status:** `FINALIZED & LOCKED` (2026-12-26) — Ready for native Rust implementation.
 > **Quick Entry Points:** [docs/README.md](docs/README.md) · [docs/DESIGN_TOKENS_QUICKREF.md](docs/DESIGN_TOKENS_QUICKREF.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/ANILIST_GRAPHQL_REF.md](docs/ANILIST_GRAPHQL_REF.md) · Visual reference: [design/animo-mockup.html](design/animo-mockup.html).
-> **Design System Authority:** Strictly `sabisho/neobrutalist-rune` v1.0.0 (`neo_brutalism_rune`, Neo-Brutalism v3.2 on `anomalyco/rune` `rev = fe9b5cf`).
+> **Design System Authority:** Strictly `sabisho/neobrutalist-rune` v1.1.1 (`neo_brutalism_rune`, Neo-Brutalism v3.2 on `anomalyco/rune` `rev = fe9b5cf`).
 > Zero custom colors, radii, borders, shadows, fonts, or soft effects.
 
 ---

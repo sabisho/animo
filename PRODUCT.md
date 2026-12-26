@@ -8,7 +8,7 @@ adaptive
 
 ## Stack
 
-Rust desktop + mobile native app built on `anomalyco/rune` (pinned to `rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75"`) and `neo_brutalism_rune` (`git = "https://github.com/sabisho/neobrutalist-rune.git"`, `tag = "v1.0.0"`), backed by the AniList GraphQL API v2 (`https://graphql.anilist.co`).
+Rust desktop + mobile native app built on `anomalyco/rune` (pinned to `rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75"`) and `neo_brutalism_rune` (`git = "https://github.com/sabisho/neobrutalist-rune.git"`, `tag = "v1.1.1"`), using a 4-crate workspace (`animo-core`, `animo-tls`, `animo-ui-neobrutalism`, `animo-app`) backed by the AniList GraphQL API v2 (`https://graphql.anilist.co`).
 
 ## Users
 
@@ -39,7 +39,7 @@ A GPU-rendered native Rust AniList client with zero web-wrapper overhead, determ
   - Supported list statuses: `CURRENT`, `PLANNING`, `COMPLETED`, `PAUSED`, `DROPPED`, `REPEATING`.
   - Title languages: Romaji, English, Native (configurable in Settings).
   - Score formats: `POINT_100`, `POINT_10_DECIMAL`, `POINT_10`, `POINT_5`, `POINT_3`.
-- **Design system constraint (binding):** Strictly consume `neo_brutalism_rune` (`sabisho/neobrutalist-rune` v1.0.0 / Neo-Brutalism v3.2) widgets, layout primitives, tokens, shaders, typography, and motion physics. Zero custom styling deviations; any genuinely reusable new widget belongs in `crates/neo_brutalism_rune/`.
+- **Design system constraint (binding):** Strictly consume `neo_brutalism_rune` (`sabisho/neobrutalist-rune` v1.1.1 / Neo-Brutalism v3.2) widgets, layout primitives, tokens, shaders, typography, and motion physics. Zero custom styling deviations; any genuinely reusable new widget belongs in `crates/neo_brutalism_rune/`.
 - **Undecided facts:** Exact crate/binary packaging targets for iOS/Android distribution, local SQLite vs JSON cache layer, and exact OAuth redirect URI scheme for desktop vs mobile.
 
 ## Brand Commitments
